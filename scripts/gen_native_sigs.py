@@ -25,30 +25,33 @@ ARGKIND = {
     "NA_BYTES": "bytes",
     "NA_RAWPTR": "rawptr",
     "NA_ARR_STR": "[str]",
+    "NA_ARR_I32": "[i32]",
     "NA_ARR_BYTES": "[bytes]",
     "NA_WIRE": "wire",
     "NA_UNTIL": "until",
+    "NA_NUM": "num",
+    "NA_NUM_INT": "int",
+    "NA_NUM_FLT": "float",
+    "NA_VEC": "[float]",
 }
 
 ROW = re.compile(
-    r'\{"([a-z_0-9]+)", "([a-z_0-9]+)", (\d+), \{([^}]*)\}, (NULL|"[^"]*"), [01]\},?'
+    r'\{"([a-z_0-9/]+)",\s*"([a-z_0-9]+)",\s*(\d+),\s*\{([^}]*)\},\s*(NULL|"[^"]*"),\s*[01]\},?'
 )
 
 
 def parse_sigs(path):
     rows = []
-    for line in path.read_text().splitlines():
-        m = ROW.search(line)
-        if not m:
-            continue
+    text = path.read_text()
+    for m in ROW.finditer(text):
         pkg, name, nargs, kinds, ret = m.groups()
         kinds = [k.strip() for k in kinds.split(",") if k.strip() and k.strip() != "0"]
         params = []
         for k in kinds:
             if k not in ARGKIND:
-                raise SystemExit(f"unknown arg kind {k} in {path}:{line.strip()}")
+                raise SystemExit(f"unknown arg kind {k} in {path}:{m.group(0)}")
             params.append(ARGKIND[k])
-        assert len(params) == int(nargs), f"nargs mismatch: {line.strip()}"
+        assert len(params) == int(nargs), f"nargs mismatch: {m.group(0)}"
         rows.append((pkg, name, params, None if ret == "NULL" else ret[1:-1]))
     return rows
 
