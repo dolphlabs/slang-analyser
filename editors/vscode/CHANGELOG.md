@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
+
+- Synced native package signatures with `slang v0.3.3` (503 signatures across 17
+  packages, up from 160): adds `math`, `math/vec`, `unicode`, `compress`
+  (`zstd`, `brotli`, `lz4`), `net` TLS hardening, QUIC (`net.quic_*`),
+  low-level networking (`shutdown*`, `local_addr`, `peer_addr`, batch UDP,
+  Unix `SOCK_DGRAM`, `SCM_RIGHTS` FD passing), and previously skipped
+  multi-line native signatures (`net.tls_dial_until`, `net.send_to_until`,
+  `net.recv_from_until`, `net.send_file_until`).
+
+## 0.2.0
 
 - Code completion: locals and parameters in scope (with inferred types),
   struct fields and methods after `.` (including `self.` in methods),
