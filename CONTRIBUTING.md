@@ -78,6 +78,8 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Only tag from a `main` where `ci.yml` is green. If a release is broken,
+Only tag from a `main` where `ci.yml` is green. To check the builds first,
+run `gh workflow run release.yml --ref main`: it builds every target and
+publishes nothing. If a release is broken,
 delete and re-push the tag, or push a new one; the extension version is
 taken from the tag.

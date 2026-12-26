@@ -8,6 +8,8 @@ on:
   push:
     tags:
       - "v*"
+  # Run by hand on a branch to build every target and publish nothing.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -27,7 +29,9 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             exe: slanganalyser
-          - os: macos-15
+          # Built on the Intel runner: a job for macos-15 (arm64) never got a
+          # machine for v0.2.1, and publishing waits for every target.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             exe: slanganalyser
           - os: windows-2022
@@ -71,6 +75,7 @@ jobs:
 
   publish-github:
     needs: [server]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
@@ -117,6 +122,7 @@ jobs:
 
   publish-marketplace:
     needs: [publish-github]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     # NOTE: `secrets` is not a valid context in a job-level `if`; the
     # secret is exposed via `env` and the publish step gates on that.
@@ -148,6 +154,7 @@ jobs:
 
   publish-openvsx:
     needs: [publish-github]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     # Same `secrets`-in-job-`if` restriction as above: gate the step.
     env:
