@@ -75,6 +75,8 @@ pub enum Item {
 pub struct FnDecl {
     pub pub_: bool,
     pub extern_: bool,
+    /// `blocking extern fn`: the call runs off the worker.
+    pub blocking: bool,
     pub name: String,
     pub tparams: Vec<String>,
     pub params: Vec<Param>,

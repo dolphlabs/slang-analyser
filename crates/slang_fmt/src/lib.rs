@@ -179,6 +179,9 @@ fn fmt_fn(p: &mut Printer, f: &FnDecl) {
     if f.pub_ {
         p.out.push_str("pub ");
     }
+    if f.blocking {
+        p.out.push_str("blocking ");
+    }
     if f.extern_ {
         p.out.push_str("extern ");
     }
@@ -886,6 +889,16 @@ mod tests {
         let out = fmt("// top\nlet x = 1; // trailing\n");
         assert!(out.contains("// top"));
         assert!(out.contains("// trailing"));
+    }
+
+    #[test]
+    fn should_format_blocking_extern_fn() {
+        let out = fmt("pub blocking  extern fn f(n:i32)->i32;\nlet blocking=1;\n");
+        assert!(
+            out.starts_with("pub blocking extern fn f(n: i32) -> i32;\n"),
+            "{out}"
+        );
+        assert_eq!(format(&out).unwrap(), out);
     }
 
     #[test]

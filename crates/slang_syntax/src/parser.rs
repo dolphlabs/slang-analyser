@@ -164,6 +164,7 @@ impl Parser {
             | TokenKind::KwImpl
             | TokenKind::KwExtern
             | TokenKind::KwGc => Some(Top::Item(self.parse_item()?)),
+            _ if self.at_blocking() => Some(Top::Item(self.parse_item()?)),
             TokenKind::KwLet => {
                 // Top-level `let` is a package global / main local.
                 let s = self.bump().span; // let
@@ -256,11 +257,31 @@ impl Parser {
         }
     }
 
+    /// `blocking` before `extern` or `fn`. It is a word only there, so it
+    /// stays free as a name (`parse_program` in slang's `src/parser.c`).
+    fn at_blocking(&self) -> bool {
+        self.at(TokenKind::Ident)
+            && self.peek().text.as_deref() == Some("blocking")
+            && matches!(self.peek2_kind(), TokenKind::KwExtern | TokenKind::KwFn)
+    }
+
     fn parse_item(&mut self) -> Option<Item> {
         let mut pub_ = false;
         if self.at(TokenKind::KwPub) {
             self.bump();
             pub_ = true;
+        }
+        let mut blocking = false;
+        if self.at_blocking() {
+            if self.peek2_kind() == TokenKind::KwFn {
+                self.err_here(
+                    "'blocking' is for C functions: write 'blocking extern fn'; \
+                     a slang fn that waits already parks its task",
+                );
+            } else {
+                blocking = true;
+            }
+            self.bump();
         }
         match self.peek_kind() {
             TokenKind::KwFn => self.parse_fn(pub_, false).map(Item::Fn),
@@ -272,7 +293,10 @@ impl Parser {
                     self.err_here("expected 'fn' after 'extern'");
                     return None;
                 }
-                self.parse_fn(pub_, true).map(Item::Fn)
+                self.parse_fn(pub_, true).map(|mut f| {
+                    f.blocking = blocking;
+                    Item::Fn(f)
+                })
             }
             TokenKind::KwStruct => self.parse_struct(pub_, false).map(Item::Struct),
             TokenKind::KwGc => {
@@ -389,6 +413,7 @@ impl Parser {
             return Some(FnDecl {
                 pub_,
                 extern_: true,
+                blocking: false,
                 name,
                 tparams,
                 params,
@@ -402,6 +427,7 @@ impl Parser {
         Some(FnDecl {
             pub_,
             extern_: false,
+            blocking: false,
             name,
             tparams,
             params,
