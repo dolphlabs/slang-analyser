@@ -21,7 +21,9 @@
 use crate::{
     bracket_content, fn_end, map_value, result_parts, type_string, unwrap_single, Db, FileData,
 };
-use slang_syntax::{Block, Else, Expr, FnDecl, Item, Span, Stmt, SwitchBody, Type};
+use slang_syntax::{
+    Block, Else, Expr, ExprKind, FnDecl, Item, Span, Stmt, SwitchBody, SwitchCase, Type,
+};
 
 /// Where a binding's type comes from. Resolved lazily so that a lookup
 /// by name only infers the one binding it returns.
@@ -43,6 +45,8 @@ pub(crate) enum TypeSrc<'a> {
     MapVal(&'a Expr),
     /// `select` receive bind: the element type of the channel.
     ChanElem(&'a Expr),
+    /// `case Shape.Rect(w, h)`: a type of the variant's payload, by index.
+    Payload(&'a Expr, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -202,7 +206,14 @@ impl Db {
                     walk_stmts(&body.stmts, offset, mode, &mut out);
                 }
             }
-            None => walk_stmts(&fd.file.body, offset, mode, &mut out),
+            None => {
+                for item in &fd.file.items {
+                    if let Item::Let { init, .. } = item {
+                        walk_expr(init, offset, mode, &mut out);
+                    }
+                }
+                walk_stmts(&fd.file.body, offset, mode, &mut out);
+            }
         }
         out
     }
@@ -224,7 +235,117 @@ fn walk_stmts<'a>(stmts: &'a [Stmt], offset: usize, mode: Mode, out: &mut Vec<Bi
     }
 }
 
+/// The expressions a statement holds directly, not those in its blocks.
+fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
+    match s {
+        Stmt::Let { init: e, .. }
+        | Stmt::If { cond: e, .. }
+        | Stmt::While { cond: e, .. }
+        | Stmt::ForIn { iter: e, .. }
+        | Stmt::Expr { expr: e, .. }
+        | Stmt::Guard { cond: e, .. }
+        | Stmt::Spawn { call: e, .. }
+        | Stmt::Defer { call: e, .. }
+        | Stmt::Switch { scrut: e, .. } => vec![e],
+        Stmt::Assign { target, value, .. } => vec![target, value],
+        Stmt::ForRange { start, end, .. } => vec![start, end],
+        Stmt::Return { value, .. } => value.iter().collect(),
+        Stmt::GuardLet { expr, err_expr, .. } | Stmt::IfLet { expr, err_expr, .. } => {
+            std::iter::once(expr).chain(err_expr).collect()
+        }
+        Stmt::Select { cases, .. } => cases
+            .iter()
+            .flat_map(|c| std::iter::once(&c.ch).chain(&c.val).chain(&c.guard))
+            .collect(),
+        Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Unsafe { .. } => Vec::new(),
+    }
+}
+
+/// The expressions directly inside `e`.
+fn sub_exprs(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        ExprKind::Int { .. }
+        | ExprKind::Float(_)
+        | ExprKind::String(_)
+        | ExprKind::Bytes(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Ident(_) => Vec::new(),
+        ExprKind::Binary { lhs, rhs, .. } => vec![lhs, rhs],
+        ExprKind::Unary { operand, .. } | ExprKind::Cast { operand, .. } => vec![operand],
+        ExprKind::Call { callee, args, .. } => callee.as_deref().into_iter().chain(args).collect(),
+        ExprKind::MethodCall { recv, args, .. } => std::iter::once(&**recv).chain(args).collect(),
+        ExprKind::Index { base, index } => vec![base, index],
+        ExprKind::Slice {
+            base, start, end, ..
+        } => std::iter::once(&**base)
+            .chain(start.as_deref())
+            .chain(end.as_deref())
+            .collect(),
+        ExprKind::List(items) => items.iter().collect(),
+        ExprKind::MapLit(pairs) => pairs.iter().flat_map(|(k, v)| [k, v]).collect(),
+        ExprKind::Field { base, .. } => vec![base],
+        ExprKind::StructLit { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
+        ExprKind::Spawn(call) => vec![call],
+        ExprKind::Switch {
+            scrut,
+            cases,
+            default,
+        } => std::iter::once(&**scrut)
+            .chain(cases.iter().filter_map(|c| arm_value(&c.body)))
+            .chain(default.as_deref().and_then(arm_value))
+            .collect(),
+    }
+}
+
+fn arm_value(b: &SwitchBody) -> Option<&Expr> {
+    match b {
+        SwitchBody::Expr(e) => Some(e),
+        SwitchBody::Block(_) => None,
+    }
+}
+
+/// Names bound inside an expression: the payload names of a `switch`
+/// value's arms. Follows the one path of nested expressions down to
+/// `offset`, in a loop because a long `a + b + ..` nests deeply.
+fn walk_expr<'a>(e: &'a Expr, offset: usize, mode: Mode, out: &mut Vec<Binding<'a>>) {
+    let mut next = Some(e).filter(|e| within(&e.span, offset));
+    while let Some(e) = next {
+        if let ExprKind::Switch { cases, .. } = &e.kind {
+            for c in cases {
+                bind_payload(c, offset, mode, out);
+            }
+        }
+        next = sub_exprs(e).into_iter().find(|s| within(&s.span, offset));
+    }
+}
+
+/// `case Shape.Rect(w, h)` binds `w` and `h` in its own arm.
+fn bind_payload<'a>(c: &'a SwitchCase, offset: usize, mode: Mode, out: &mut Vec<Binding<'a>>) {
+    let [label] = c.vals.as_slice() else {
+        return;
+    };
+    let Some((_, names)) = label.variant_pattern() else {
+        return;
+    };
+    let in_arm = end(&label.span) < offset && within(&c.span, offset);
+    for (i, n) in names.iter().enumerate() {
+        let ExprKind::Ident(name) = &n.kind else {
+            continue;
+        };
+        if name != "_" && (in_arm || (mode == Mode::Lookup && within(&n.span, offset))) {
+            out.push(Binding {
+                name,
+                line: n.span.line,
+                src: TypeSrc::Payload(label, i),
+            });
+        }
+    }
+}
+
 fn walk_stmt<'a>(s: &'a Stmt, offset: usize, mode: Mode, out: &mut Vec<Binding<'a>>) {
+    for e in stmt_exprs(s) {
+        walk_expr(e, offset, mode, out);
+    }
     match s {
         Stmt::Let {
             name,
@@ -367,6 +488,7 @@ fn walk_stmt<'a>(s: &'a Stmt, offset: usize, mode: Mode, out: &mut Vec<Binding<'
         }
         Stmt::Switch { cases, default, .. } => {
             for c in cases {
+                bind_payload(c, offset, mode, out);
                 if let SwitchBody::Block(b) = &c.body {
                     walk_block(b, offset, mode, out);
                 }
@@ -409,6 +531,11 @@ impl Db {
                 let t = self.chase(fd, t, b.name, e.span.offset);
                 map_value(&t).unwrap_or_else(|| "str".to_string())
             }
+            TypeSrc::Payload(label, i) => label
+                .variant_pattern()
+                .and_then(|(path, _)| self.find_variant(&fd.package, &path))
+                .and_then(|(s, v)| s.payloads.get(v)?.get(i).cloned())
+                .unwrap_or_else(|| "{unknown}".to_string()),
             TypeSrc::ChanElem(e) => {
                 let t = self.infer_expr(fd, e, e.span.offset);
                 let t = self.chase(fd, t, b.name, e.span.offset);
@@ -538,5 +665,66 @@ fn f() -> int {
             .goto_def(&path, ELSE_BIND.find("why.code").unwrap())
             .unwrap();
         assert_eq!(loc.line, 9);
+    }
+
+    const SHAPES: &str = "enum Shape {
+    Point,
+    Rect(float, str),
+}
+struct P { x: int }
+fn area(s: Shape, p: &'a P) -> float {
+    switch s {
+        case Shape.Rect(aw, _) { println(aw); }
+        default { println(p.x); }
+    }
+    let made = Shape.Rect(1.0, \"a\");
+    println(made);
+    return 1.0 + switch s {
+        case Shape.Point { 0.0 }
+        case Shape.Rect(bw, name) { pick(name, bw) }
+    };
+}
+let top = switch t { case Shape.Rect(cw, _) { cw } default { 0.0 } };
+";
+
+    #[test]
+    fn should_type_switch_payload_bindings() {
+        for (needle, delta, want) in [
+            ("Rect(aw", 5, "float"),
+            ("println(aw", 8, "float"),
+            ("name) {", 0, "str"),
+            ("pick(name", 5, "str"),
+            ("bw) }", 0, "float"),
+            ("{ cw }", 2, "float"),
+            ("println(made", 8, "Shape"),
+            ("p.x", 2, "int"),
+            ("Shape.Rect(1.0", 6, "Shape.Rect(float, str)"),
+            ("Shape.Point {", 6, "Shape"),
+        ] {
+            let got = hover_ty(SHAPES, needle, delta);
+            assert_eq!(got.as_deref(), Some(want), "{needle}");
+        }
+    }
+
+    #[test]
+    fn should_scope_payload_bindings_to_their_arm() {
+        let path = PathBuf::from("main.sl");
+        let db = Db::load_single("main", &path, SHAPES).unwrap();
+        let has = |needle: &str, name: &str| {
+            let off = SHAPES.find(needle).unwrap();
+            let items = db.completions(&path, SHAPES, off);
+            items.iter().any(|c| c.label == name)
+        };
+        assert!(has("println(aw", "aw") && has("pick(name", "bw") && has("cw }", "cw"));
+        assert!(!has("println(p.x", "aw") && !has("println(made", "aw"));
+        assert!(!has("0.0 }", "bw") && !has("println(aw", "bw") && !has("pick(name", "_"));
+    }
+
+    #[test]
+    fn should_go_to_the_enum_variant() {
+        let path = PathBuf::from("main.sl");
+        let db = Db::load_single("main", &path, SHAPES).unwrap();
+        let off = SHAPES.find("Shape.Rect(1.0").unwrap() + 6;
+        assert_eq!(db.goto_def(&path, off).unwrap().line, 3);
     }
 }

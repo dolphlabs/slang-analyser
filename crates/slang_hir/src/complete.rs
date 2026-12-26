@@ -271,10 +271,11 @@ fn type_item(s: &StructSym, rank: u8) -> Completion {
 fn variants(s: &StructSym) -> Vec<Completion> {
     s.fields
         .iter()
-        .map(|(v, _, _)| Completion {
+        .enumerate()
+        .map(|(i, (v, _, _))| Completion {
             label: v.clone(),
             kind: CompletionKind::EnumMember,
-            detail: format!("{}.{v}", s.name),
+            detail: s.variant_detail(i),
             docs: s.docs.clone(),
             rank: RANK_LOCAL,
         })

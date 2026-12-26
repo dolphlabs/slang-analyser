@@ -63,3 +63,49 @@ fn should_lex_reserved_type_words_as_idents() {
     assert!(toks.iter().filter(|t| t.kind == TokenKind::Ident).count() >= 3);
     assert!(!toks.iter().any(|t| t.kind == TokenKind::TyPeer));
 }
+
+#[test]
+fn should_lex_float_exponents() {
+    for (src, want) in [
+        ("1e9", 1e9),
+        ("1E-7", 1e-7),
+        ("2.5e+3", 2500.0),
+        ("1_000.2_5", 1000.25),
+        ("1_0e1_0", 1e11),
+    ] {
+        let toks = lex(src).unwrap();
+        assert_eq!((toks[0].kind, toks[0].float_val), (TokenKind::Float, want));
+        assert_eq!((toks[0].span.len, toks.len()), (src.len(), 2), "{src}");
+    }
+    // `e` without digits is a name after the number, and `1..2` a range
+    assert_eq!(lex("1ex").unwrap()[0].kind, TokenKind::Int);
+    assert_eq!(lex("1..2").unwrap()[1].kind, TokenKind::DotDot);
+    assert!(lex("1e999").unwrap_err().message.contains("too large"));
+    assert!(lex("1e-999").unwrap_err().message.contains("too small"));
+    assert_eq!(lex("0e-999").unwrap()[0].float_val, 0.0);
+}
+
+#[test]
+fn should_lex_wide_escapes() {
+    let toks = lex(r#"b"\x1b\u00e9\u{1F600}!" "\x1b[2K \u{feff}""#).unwrap();
+    assert_eq!(
+        toks[0].bytes.as_deref(),
+        Some("\u{1b}\u{e9}\u{1F600}!".as_bytes())
+    );
+    assert!(toks[1].text.as_ref().unwrap().starts_with("\u{1b}[2K "));
+    for (src, want) in [
+        (r#""\x1""#, "two hex digits"),
+        (r#""\u12""#, "four hex digits"),
+        (r#""\u{}""#, "one to six"),
+        (r#""\u{1234567}""#, "one to six"),
+        (r#""\u{12""#, "one to six"),
+        (r#""\ud800""#, "surrogate"),
+        (r#""\u{110000}""#, "past U+10FFFF"),
+        (r#"b"\u{"#, "one to six"),
+        (r#"b"\x"#, "two hex digits"),
+        (r#""\q""#, "unknown escape"),
+    ] {
+        let e = lex(src).unwrap_err();
+        assert!(e.message.contains(want), "{src}: {}", e.message);
+    }
+}

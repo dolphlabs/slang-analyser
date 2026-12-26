@@ -10,8 +10,8 @@
 //! the file is left as it was.
 
 use slang_syntax::{
-    lex_with_comments, parse, Block, Else, EnumDecl, Expr, ExprKind, File, FnDecl, ImplDecl, Item,
-    SelectCase, Stmt, StructDecl, SwitchBody, SwitchCase, Type, TypeKind,
+    lex_with_comments, lifetime_prefix, parse, Block, Else, EnumDecl, Expr, ExprKind, File, FnDecl,
+    ImplDecl, Item, SelectCase, Stmt, StructDecl, SwitchBody, SwitchCase, Type, TypeKind,
 };
 
 #[derive(Debug, Clone)]
@@ -245,6 +245,7 @@ fn fmt_fn(p: &mut Printer, f: &FnDecl) {
     if !f.tparams.is_empty() {
         p.out.push_str(&format!("[{}]", f.tparams.join(", ")));
     }
+    fmt_lifetimes(p, &f.lifetimes);
     p.out.push('(');
     for (i, param) in f.params.iter().enumerate() {
         if i > 0 {
@@ -286,6 +287,7 @@ fn fmt_struct(p: &mut Printer, s: &StructDecl) {
     if !s.tparams.is_empty() {
         p.out.push_str(&format!("[{}]", s.tparams.join(", ")));
     }
+    fmt_lifetimes(p, &s.lifetimes);
     fmt_tag(p, &s.tag);
     p.out.push_str(" { ");
     for (i, f) in s.fields.iter().enumerate() {
@@ -298,6 +300,12 @@ fn fmt_struct(p: &mut Printer, s: &StructDecl) {
         fmt_tag(p, &f.tag);
     }
     p.out.push_str(" }");
+}
+
+fn fmt_lifetimes(p: &mut Printer, lts: &[String]) {
+    if !lts.is_empty() {
+        p.out.push_str(&format!("<'{}>", lts.join(", '")));
+    }
 }
 
 fn fmt_tag(p: &mut Printer, tag: &Option<String>) {
@@ -336,6 +344,16 @@ fn fmt_enum(p: &mut Printer, e: &EnumDecl) {
             p.out.push_str(", ");
         }
         p.out.push_str(&v.name);
+        if !v.payload.is_empty() {
+            p.out.push('(');
+            for (i, t) in v.payload.iter().enumerate() {
+                if i > 0 {
+                    p.out.push_str(", ");
+                }
+                fmt_type(p, t);
+            }
+            p.out.push(')');
+        }
         if let Some(n) = v.value {
             // Only print explicit values; the parser resolves default
             // ordinals too, so re-derive: explicit iff it breaks the run.
@@ -619,6 +637,10 @@ fn fmt_select_case(p: &mut Printer, c: &SelectCase) {
         p.out.push_str(" = ");
         fmt_expr(p, &c.ch, 0);
     }
+    if let Some(g) = &c.guard {
+        p.out.push_str(" when ");
+        fmt_expr(p, g, 0);
+    }
     p.out.push(' ');
     fmt_block(p, &c.body);
     p.out.push('\n');
@@ -686,12 +708,15 @@ fn fmt_type(p: &mut Printer, t: &Type) {
             fmt_type(p, i);
             p.out.push(']');
         }
-        TypeKind::Ref(i) => {
+        TypeKind::Ref(lt, i) => {
             p.out.push('&');
+            p.out.push_str(&lifetime_prefix(lt));
             fmt_type(p, i);
         }
-        TypeKind::RefMut(i) => {
-            p.out.push_str("&mut ");
+        TypeKind::RefMut(lt, i) => {
+            p.out.push('&');
+            p.out.push_str(&lifetime_prefix(lt));
+            p.out.push_str("mut ");
             fmt_type(p, i);
         }
         TypeKind::Own(i) => {
@@ -704,6 +729,10 @@ fn fmt_type(p: &mut Printer, t: &Type) {
         }
         TypeKind::Ptr(i) => {
             p.out.push('*');
+            fmt_type(p, i);
+        }
+        TypeKind::PtrMut(i) => {
+            p.out.push_str("*mut ");
             fmt_type(p, i);
         }
         TypeKind::Fn {
@@ -1024,6 +1053,24 @@ mod tests {
         assert!(!same_program(&file, 0, "let a = ;"));
         let (file, _) = parse(lex_with_comments("f(); let a = 1;").unwrap().0);
         assert!(!same_program(&file, 0, "let a = 1; f();"));
+    }
+
+    #[test]
+    fn should_format_enums_lifetimes_and_guards() {
+        let out = fmt(
+            "enum E{A,B(int,[str],),C=9}\nstruct V<'a,>{r:&'a int,m:&'a mut int,p:*mut int}\n\
+             fn f<'a,'b>(x:&'a int)->&'a int{return x;}\n\
+             select{case chan_send(c,1e-9)when n>0{}}\nlet s=\"\\x1b\\u{e9}\";\n",
+        );
+        assert_eq!(
+            out,
+            "enum E { A, B(int, [str]), C = 9 }\n\
+             struct V<'a> { r: &'a int, m: &'a mut int, p: *mut int }\n\
+             fn f<'a, 'b>(x: &'a int) -> &'a int {\n    return x;\n}\n\n\
+             select {\n    case chan_send(c, 1e-9) when n > 0 {\n    }\n}\n\
+             let s = \"\\x1b\\u{e9}\";\n"
+        );
+        assert_eq!(format(&out).unwrap(), out);
     }
 
     #[test]

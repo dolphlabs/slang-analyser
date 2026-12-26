@@ -24,11 +24,15 @@ pub enum TypeKind {
     },
     Chan(Box<Type>),
     Join(Box<Type>),
-    Ref(Box<Type>),
-    RefMut(Box<Type>),
+    /// `&T`, with its lifetime's name in `&'a T`.
+    Ref(Option<String>, Box<Type>),
+    RefMut(Option<String>, Box<Type>),
     Own(Box<Type>),
     Gc(Box<Type>),
+    /// `*T`
     Ptr(Box<Type>),
+    /// `*mut T`
+    PtrMut(Box<Type>),
     Fn {
         /// `extern fn(..)`: a C function pointer.
         extern_: bool,
@@ -91,6 +95,8 @@ pub struct FnDecl {
     pub blocking: bool,
     pub name: String,
     pub tparams: Vec<String>,
+    /// `<'a, 'b>`, without the quotes.
+    pub lifetimes: Vec<String>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
     pub body: Option<Block>,
@@ -107,6 +113,8 @@ pub struct StructDecl {
     pub tag: Option<String>,
     pub name: String,
     pub tparams: Vec<String>,
+    /// `<'a, 'b>`, without the quotes.
+    pub lifetimes: Vec<String>,
     pub fields: Vec<Field>,
     pub span: Span,
 }
@@ -130,6 +138,8 @@ pub struct EnumDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumVariant {
     pub name: String,
+    /// The types in `Rect(float, float)`; empty for a plain variant.
+    pub payload: Vec<Type>,
     pub value: Option<i64>,
     pub span: Span,
 }
@@ -274,12 +284,16 @@ pub struct SelectCase {
     pub bind: Option<String>,
     pub ch: Expr,
     pub val: Option<Expr>,
+    /// `when cond`: the arm takes part only if it is true.
+    pub guard: Option<Expr>,
     pub body: Block,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchCase {
+    /// `Shape.Rect(w, h)` parses as a call whose arguments are the names
+    /// it binds in the arm; see [`Expr::variant_pattern`].
     pub vals: Vec<Expr>,
     pub body: SwitchBody,
     pub span: Span,
@@ -357,4 +371,38 @@ pub enum ExprKind {
         cases: Vec<SwitchCase>,
         default: Option<Box<SwitchBody>>,
     },
+}
+
+/// `'a ` between `&` and the type, or nothing.
+pub fn lifetime_prefix(lt: &Option<String>) -> String {
+    lt.as_ref().map(|l| format!("'{l} ")).unwrap_or_default()
+}
+
+impl Expr {
+    /// `a.b.c` as text, when the expression is only names and dots.
+    pub fn path(&self) -> Option<String> {
+        match &self.kind {
+            ExprKind::Ident(n) => Some(n.clone()),
+            ExprKind::Field { base, name } => Some(format!("{}.{name}", base.path()?)),
+            _ => None,
+        }
+    }
+
+    /// A call on a dotted name, `Shape.Rect(w, h)` or `geo.Shape.Rect(w, h)`,
+    /// as the name and the arguments. As a `switch` label it is a variant
+    /// and the names its payload binds (`normalize_switch_case_label` in
+    /// slang's `src/parser.c`).
+    pub fn variant_pattern(&self) -> Option<(String, &[Expr])> {
+        match &self.kind {
+            ExprKind::Call {
+                name: Some(n),
+                args,
+                ..
+            } if n.contains('.') => Some((n.clone(), args)),
+            ExprKind::MethodCall { recv, name, args } => {
+                Some((format!("{}.{name}", recv.path()?), args))
+            }
+            _ => None,
+        }
+    }
 }
