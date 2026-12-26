@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- More of slang parses, formats and highlights: enum variants with a payload
+  (`Circle(float)`), lifetimes (`fn f<'a>(x: &'a int)`), `*mut T`, `when` on a
+  `select` arm, floats with an exponent (`1e-9`), the string escapes `\xHH`,
+  `\uXXXX` and `\u{H..H}`, and a trailing comma in every list slangc takes one.
+- `case Shape.Circle(r)` gives `r` its type in the arm, in hover, completion
+  and goto-definition. That includes a `switch` used as a value.
+- Fix: a file with a `switch` value directly inside another's arm could not be
+  formatted.
+- Goto-definition on `Shape.Circle` goes to the variant, not the enum, and
+  works on an imported enum (`geo.Shape.Circle`).
+
 ## 0.2.3
 
 - `else |e|` on `guard let` and `if let` parses and formats, and the name

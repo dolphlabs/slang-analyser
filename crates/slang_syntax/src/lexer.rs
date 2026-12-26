@@ -117,6 +117,66 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// `\xHH`, `\uXXXX` and `\u{H..H}`, in both literal kinds. Mirrors
+    /// `decode_wide_escape` in slang's `src/lexer.c`: `i` is on the letter
+    /// after the backslash; returns the bytes and the escape's last index.
+    fn decode_wide_escape(
+        &self,
+        i: usize,
+        end: usize,
+        what: &str,
+    ) -> Result<(Vec<u8>, usize), LexError> {
+        let hex = |k: usize| {
+            self.src[..end]
+                .get(k)
+                .and_then(|&c| hex_val(c))
+                .map(u32::from)
+        };
+        if self.src[i] == b'x' {
+            let (Some(hi), Some(lo)) = (hex(i + 1), hex(i + 2)) else {
+                return Err(self.err(&format!(
+                    "invalid \\xHH escape in {what}: two hex digits are required"
+                )));
+            };
+            return Ok((vec![(hi * 16 + lo) as u8], i + 2));
+        }
+        let mut cp = 0;
+        let last = if self.src[..end].get(i + 1) == Some(&b'{') {
+            let mut j = i + 2;
+            while let Some(h) = hex(j).filter(|_| j < i + 8) {
+                cp = cp * 16 + h;
+                j += 1;
+            }
+            if j == i + 2 || self.src[..end].get(j) != Some(&b'}') {
+                return Err(self.err(&format!(
+                    "invalid \\u{{...}} escape in {what}: one to six hex digits, then '}}'"
+                )));
+            }
+            j
+        } else {
+            for k in i + 1..=i + 4 {
+                let Some(h) = hex(k) else {
+                    return Err(self.err(&format!(
+                        "invalid \\uXXXX escape in {what}: four hex digits are required \
+                         (or \\u{{...}} for one to six)"
+                    )));
+                };
+                cp = cp * 16 + h;
+            }
+            i + 4
+        };
+        match char::from_u32(cp) {
+            Some(c) => Ok((c.to_string().into_bytes(), last)),
+            None if cp > 0x10FFFF => Err(self.err(&format!(
+                "\\u escape in {what} is past U+10FFFF, the last Unicode code point"
+            ))),
+            None => Err(self.err(&format!(
+                "\\u escape in {what} names a UTF-16 surrogate, which is not a character; \
+                 write the code point itself, as \\u{{1F600}}"
+            ))),
+        }
+    }
+
     fn decode_string_body(&self, start: usize, end: usize) -> Result<String, LexError> {
         // Mirrors decode_string(): `${...}` interpolation is kept verbatim
         // between \x01 markers for the parser to split on later.
@@ -182,6 +242,11 @@ impl<'a> Lexer<'a> {
                     b'0' => out.push('\0'),
                     b'"' => out.push('"'),
                     b'\\' => out.push('\\'),
+                    b'x' | b'u' => {
+                        let (bytes, last) = self.decode_wide_escape(i, end, "string literal")?;
+                        out.extend(bytes.into_iter().map(char::from));
+                        i = last;
+                    }
                     _ => return Err(self.err("unknown escape sequence in string literal")),
                 }
                 i += 1;
@@ -263,17 +328,44 @@ impl<'a> Lexer<'a> {
         while self.peek(0).is_ascii_digit() || self.peek(0) == b'_' {
             self.pos += 1;
         }
-        if self.peek(0) == b'.' && self.peek(1).is_ascii_digit() {
+        // A fraction (.5), an exponent (e9, E-7, e+3), or both make a float.
+        let frac = self.peek(0) == b'.' && self.peek(1).is_ascii_digit();
+        if frac {
             self.pos += 1; // consume '.'
-            while self.peek(0).is_ascii_digit() {
+            while self.peek(0).is_ascii_digit() || self.peek(0) == b'_' {
                 self.pos += 1;
             }
+        }
+        let sign = usize::from(matches!(self.peek(1), b'+' | b'-'));
+        let exp = matches!(self.peek(0), b'e' | b'E') && self.peek(1 + sign).is_ascii_digit();
+        if exp {
+            self.pos += 1 + sign;
+            while self.peek(0).is_ascii_digit() || self.peek(0) == b'_' {
+                self.pos += 1;
+            }
+        }
+        if frac || exp {
             let raw: String = self.src[start..self.pos]
                 .iter()
                 .filter(|&&c| c != b'_')
                 .map(|&c| c as char)
                 .collect();
             let v: f64 = raw.parse().map_err(|_| self.err("invalid float literal"))?;
+            if raw.len() >= 400 {
+                return Err(self.err("float literal is too long"));
+            }
+            if v.is_infinite() {
+                return Err(self.err(&format!(
+                    "float literal {raw} is too large for a float (the largest is about 1.8e308)"
+                )));
+            }
+            let digits = raw.split(['e', 'E']).next().unwrap_or_default();
+            if v == 0.0 && digits.contains(|c: char| ('1'..='9').contains(&c)) {
+                return Err(self.err(&format!(
+                    "float literal {raw} is too small for a float: it would be 0 (the \
+                     smallest is about 4.9e-324)"
+                )));
+            }
             return Ok(Token {
                 kind: TokenKind::Float,
                 text: None,
@@ -335,15 +427,14 @@ impl<'a> Lexer<'a> {
                     b'0' => buf.push(0),
                     b'"' => buf.push(b'"'),
                     b'\\' => buf.push(b'\\'),
-                    b'x' => {
-                        let hi = hex_val(self.peek(1)).ok_or_else(|| {
-                            self.err("invalid \\xHH escape in byte string literal")
-                        })?;
-                        let lo = hex_val(self.peek(2)).ok_or_else(|| {
-                            self.err("invalid \\xHH escape in byte string literal")
-                        })?;
-                        buf.push(hi * 16 + lo);
-                        self.pos += 2;
+                    b'x' | b'u' => {
+                        let (bytes, last) = self.decode_wide_escape(
+                            self.pos,
+                            self.src.len(),
+                            "byte string literal",
+                        )?;
+                        buf.extend(bytes);
+                        self.pos = last;
                     }
                     _ => return Err(self.err("unknown escape sequence in byte string literal")),
                 }

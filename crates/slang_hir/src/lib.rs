@@ -10,8 +10,8 @@
 
 use slang_project::{self, SlProject};
 use slang_syntax::{
-    lex_with_comments, parse, Block, Else, Expr, ExprKind, File, Item, Stmt, SwitchBody, Type,
-    TypeKind,
+    lex_with_comments, lifetime_prefix, parse, Block, Else, Expr, ExprKind, File, Item, Stmt,
+    SwitchBody, Type, TypeKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -62,6 +62,19 @@ pub struct StructSym {
     pub exported: bool,
     /// An `enum` (fields are its variants, with empty types).
     pub is_enum: bool,
+    /// For an `enum`, the payload types of each variant in `fields`.
+    pub payloads: Vec<Vec<String>>,
+}
+
+impl StructSym {
+    /// `Shape.Rect(float, float)`, or `Shape.Point` without a payload.
+    pub(crate) fn variant_detail(&self, i: usize) -> String {
+        let name = format!("{}.{}", self.name, self.fields[i].0);
+        match self.payloads.get(i) {
+            Some(p) if !p.is_empty() => format!("{name}({})", p.join(", ")),
+            _ => name,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -448,6 +461,7 @@ impl Db {
                         docs: docs.get(&s.span.line).cloned().unwrap_or_default(),
                         exported: s.pub_,
                         is_enum: false,
+                        payloads: Vec::new(),
                     };
                     self.structs
                         .entry((package.to_string(), s.name.clone()))
@@ -469,6 +483,11 @@ impl Db {
                         docs: docs.get(&e.span.line).cloned().unwrap_or_default(),
                         exported: e.pub_,
                         is_enum: true,
+                        payloads: e
+                            .variants
+                            .iter()
+                            .map(|v| v.payload.iter().map(type_string).collect())
+                            .collect(),
                     };
                     self.structs
                         .entry((package.to_string(), e.name.clone()))
@@ -685,20 +704,23 @@ impl Db {
                     }
                 }
             }
-            // `Type.Variant` enum reference.
-            if let Some(s) = self.structs.get(&(package.to_string(), head.to_string())) {
-                if s.fields.iter().any(|(n, _, _)| n == rest) {
-                    return Some(Hover {
-                        symbol: ident.to_string(),
-                        ty: head.to_string(),
-                        docs: s.docs.clone(),
-                        location: Some(Location {
-                            file: s.file.clone(),
-                            line: s.line,
-                        }),
-                    });
-                }
-            }
+        }
+        // `Type.Variant` or `pkg.Type.Variant` enum reference.
+        if let Some((s, i)) = self.find_variant(package, ident) {
+            let (_, _, line) = s.fields[i];
+            return Some(Hover {
+                symbol: ident.to_string(),
+                ty: if s.payloads[i].is_empty() {
+                    ident.rsplit_once('.').map_or(ident, |(t, _)| t).to_string()
+                } else {
+                    s.variant_detail(i)
+                },
+                docs: s.docs.clone(),
+                location: Some(Location {
+                    file: s.file.clone(),
+                    line,
+                }),
+            });
         }
         // 3. Value chain walk: `c.config.database`. Plain access prefers
         // fields, call position prefers methods; each falls back.
@@ -1024,11 +1046,12 @@ fn type_string(t: &Type) -> String {
         }
         TypeKind::Chan(i) => format!("chan[{}]", type_string(i)),
         TypeKind::Join(i) => format!("join[{}]", type_string(i)),
-        TypeKind::Ref(i) => format!("&{}", type_string(i)),
-        TypeKind::RefMut(i) => format!("&mut {}", type_string(i)),
+        TypeKind::Ref(lt, i) => format!("&{}{}", lifetime_prefix(lt), type_string(i)),
+        TypeKind::RefMut(lt, i) => format!("&{}mut {}", lifetime_prefix(lt), type_string(i)),
         TypeKind::Own(i) => format!("own {}", type_string(i)),
         TypeKind::Gc(i) => format!("gc {}", type_string(i)),
         TypeKind::Ptr(i) => format!("*{}", type_string(i)),
+        TypeKind::PtrMut(i) => format!("*mut {}", type_string(i)),
         TypeKind::Fn {
             extern_,
             params,
@@ -1162,6 +1185,9 @@ impl Db {
                 }
             }
             ExprKind::Field { base, name } => {
+                if let Some(t) = e.path().and_then(|p| self.variant_type(fd, &p)) {
+                    return t;
+                }
                 let bt = self.infer_inner(fd, base, offset, d);
                 let bt = self.chase(fd, bt, "", offset);
                 if let Some(ft) = self.struct_field_type(&fd.package, generic_base(&bt), name) {
@@ -1212,7 +1238,10 @@ impl Db {
                     if let Some(r) = self.method_return(&fd.package, generic_base(&rt), rest) {
                         return r;
                     }
-                    return "{unknown}".to_string();
+                    // ... or a variant with its payload: `Shape.Circle(2.0)`
+                    return self
+                        .variant_type(fd, n)
+                        .unwrap_or_else(|| "{unknown}".to_string());
                 }
                 if let Some(r) = self.func_return(&fd.package, n) {
                     return r;
@@ -1226,7 +1255,9 @@ impl Db {
                 if let Some(r) = self.method_return(&fd.package, generic_base(&rt), name) {
                     return r;
                 }
-                "{unknown}".to_string()
+                e.variant_pattern()
+                    .and_then(|(p, _)| self.variant_type(fd, &p))
+                    .unwrap_or_else(|| "{unknown}".to_string())
             }
             ExprKind::Cast { ty, .. } => type_string(ty),
             ExprKind::StructLit { tyname, .. } => tyname.clone(),
@@ -1290,6 +1321,33 @@ impl Db {
                         (t, s.file.clone(), *fl)
                     })
             })
+    }
+
+    /// The enum and variant index `Type.Variant` or `pkg.Type.Variant`
+    /// names in `package`.
+    fn find_variant(&self, package: &str, path: &str) -> Option<(&StructSym, usize)> {
+        let (ty, variant) = path.rsplit_once('.')?;
+        let (pkg, ty) = match ty.split_once('.') {
+            Some((alias, ty)) => (
+                self.imports
+                    .get(&(package.to_string(), alias.to_string()))?
+                    .as_str(),
+                ty,
+            ),
+            None => (package, ty),
+        };
+        let s = self
+            .structs
+            .get(&(pkg.to_string(), ty.to_string()))
+            .filter(|s| s.is_enum)?;
+        let i = s.fields.iter().position(|(n, _, _)| n == variant)?;
+        Some((s, i))
+    }
+
+    /// The type of a variant's value: its enum, as `path` spells it.
+    fn variant_type(&self, fd: &FileData, path: &str) -> Option<String> {
+        self.find_variant(&fd.package, path)?;
+        path.rsplit_once('.').map(|(t, _)| t.to_string())
     }
 
     /// A struct/enum field's declared type.
@@ -1465,12 +1523,18 @@ fn map_key(ty: &str) -> Option<String> {
 /// Strip generic arguments and borrow/box prefixes: `Box[int]` -> `Box`,
 /// `&mut link` -> `link`. Used before method/struct table lookups.
 fn generic_base(ty: &str) -> &str {
-    let t = ty
-        .trim_start_matches('&')
+    let t = ty.trim_start_matches('&');
+    // `&'a T`
+    let t = match t.strip_prefix('\'').and_then(|r| r.split_once(' ')) {
+        Some((_, rest)) => rest,
+        None => t,
+    };
+    let t = t
         .trim_start_matches("mut ")
         .trim_start_matches("own ")
         .trim_start_matches("gc ")
-        .trim_start_matches('*');
+        .trim_start_matches('*')
+        .trim_start_matches("mut ");
     // `ptr[Tm]`, C's memory: its fields are Tm's
     if let Some(inner) = t.strip_prefix("ptr[").and_then(|r| r.strip_suffix(']')) {
         return generic_base(inner);

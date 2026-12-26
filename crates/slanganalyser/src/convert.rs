@@ -84,6 +84,18 @@ pub struct SemTok {
     pub kind: u32,
 }
 
+/// `when` after a `select` arm's call, and `blocking extern fn`: words
+/// only there, so the lexer leaves them as names.
+fn contextual_keyword(toks: &[Token], i: usize) -> bool {
+    match toks[i].text.as_deref() {
+        Some("when") => i > 0 && toks[i - 1].kind == TokenKind::RParen,
+        Some("blocking") => toks
+            .get(i + 1)
+            .is_some_and(|t| t.kind == TokenKind::KwExtern),
+        _ => false,
+    }
+}
+
 /// Encode tokens + comments into delta-ordered semantic tokens.
 pub fn encode_semantic(
     src: &str,
@@ -96,6 +108,7 @@ pub fn encode_semantic(
     let mut prev_is_dot = false;
     for (i, t) in toks.iter().enumerate() {
         let class = match t.kind {
+            TokenKind::Ident if contextual_keyword(toks, i) => Some(0),
             TokenKind::Ident if is_call(i) => Some(2),
             _ => token_class(t.kind, t.text.as_deref(), prev_is_dot),
         };
@@ -213,5 +226,19 @@ mod tests {
         });
         assert_eq!(kw.detail, None);
         assert_eq!(kw.documentation, None);
+    }
+
+    #[test]
+    fn should_class_contextual_words_as_keywords_only_in_place() {
+        let kinds = |src: &str, word: &str| {
+            let toks = slang_syntax::lex(src).unwrap();
+            let enc = encode_semantic(src, &toks, &[], &|_| false);
+            let at = src.find(word).unwrap() as u32;
+            enc.iter().find(|t| t.start == at).map(|t| t.kind)
+        };
+        assert_eq!(kinds("case after(5) when ready {", "when"), Some(0));
+        assert_eq!(kinds("let when = 1;", "when"), Some(3));
+        assert_eq!(kinds("blocking extern fn f();", "blocking"), Some(0));
+        assert_eq!(kinds("let blocking = 1;", "blocking"), Some(3));
     }
 }

@@ -299,3 +299,98 @@ fn should_reject_malformed_else_binding_and_keep_the_statement() {
         }
     }
 }
+
+#[test]
+fn should_parse_tagged_enums_lifetimes_and_mut_pointers() {
+    use slang_syntax::{Item, TypeKind};
+    let f = parse_src(
+        "enum Shape { Point, Rect(float, [int],), Dot = 7 }\n\
+         struct View<'a, 'b,> { r: &'a int, m: &'b mut int }\n\
+         extern fn poke(p: *mut int, q: *int);\n",
+    );
+    let Item::Enum(e) = &f.items[0] else { panic!() };
+    let sizes: Vec<_> = e.variants.iter().map(|v| v.payload.len()).collect();
+    assert_eq!(sizes, [0, 2, 0]);
+    let Item::Struct(s) = &f.items[1] else {
+        panic!()
+    };
+    assert_eq!(s.lifetimes, ["a", "b"]);
+    assert!(matches!(&s.fields[0].ty.kind, TypeKind::Ref(Some(l), _) if l == "a"));
+    assert!(matches!(&s.fields[1].ty.kind, TypeKind::RefMut(Some(l), _) if l == "b"));
+    let Item::Fn(p) = &f.items[2] else { panic!() };
+    assert!(matches!(p.params[0].ty.kind, TypeKind::PtrMut(_)));
+    assert!(matches!(p.params[1].ty.kind, TypeKind::Ptr(_)));
+}
+
+#[test]
+fn should_parse_trailing_commas_and_select_guards() {
+    let f = parse_src(
+        "fn pick[A, B,](a: A, b: map[str,]opt[int,],) -> [int,] { return [1,]; }\n\
+         switch x { case 1, 2, { a(); } case E.V(n,) { b(n,); } }\n\
+         let when = 1;\n\
+         select { case chan_send(c, v) when when > 0 { } case let y = chan_recv(c) when ok { } \
+         case after(5) { } }\n",
+    );
+    let slang_syntax::Stmt::Select { cases, .. } = &f.body[1] else {
+        panic!("{:?}", f.body);
+    };
+    let guards: Vec<_> = cases.iter().map(|c| c.guard.is_some()).collect();
+    assert_eq!(guards, [true, true, false]);
+}
+
+#[test]
+fn should_reject_bad_enums_lifetimes_and_case_patterns() {
+    for (src, want) in [
+        ("enum E { A() }", "empty payload"),
+        ("enum E { A(int) = 3 }", "both a payload"),
+        ("enum E { A( }", "expected type"),
+        ("fn f<'a, 'a>() {}", "duplicate lifetime 'a'"),
+        ("fn f<>() {}", "expected a lifetime"),
+        ("fn f[T]<'a>() {}", "a generic function cannot"),
+        ("struct S[T]<'a> { v: T }", "a generic struct cannot"),
+        ("extern fn f<'a>() {}", "that C calls"),
+        (
+            "fn f() { switch s { case E.A(1) { } } }",
+            "must be an identifier",
+        ),
+        (
+            "fn f() { switch s { case E.A(x), E.B { } } }",
+            "multiple labels",
+        ),
+        (
+            "let v = switch s { case E.A, E.B(x) { 1 } };",
+            "multiple labels",
+        ),
+    ] {
+        let (f, errors) = parse(lex(&format!("{src}\nfn g() {{}}\n")).unwrap());
+        assert!(errors[0].message.contains(want), "{src}: {errors:?}");
+        assert!(
+            f.items
+                .iter()
+                .any(|i| matches!(i, slang_syntax::Item::Fn(f) if f.name == "g")),
+            "{src}: lost the next item"
+        );
+    }
+}
+
+#[test]
+fn should_parse_a_switch_as_an_arm_value() {
+    use slang_syntax::{ExprKind, Item, SwitchBody};
+    let f = parse_src(
+        "let v = switch a { case 1 { switch b { case 2 { 3 } default { 4 } } } default { 5 } };\n",
+    );
+    let Item::Let { init, .. } = &f.items[0] else {
+        panic!()
+    };
+    let ExprKind::Switch { cases, .. } = &init.kind else {
+        panic!()
+    };
+    assert!(
+        matches!(&cases[0].body, SwitchBody::Expr(e) if matches!(e.kind, ExprKind::Switch { .. }))
+    );
+    // One value and no `;`, as in slangc; what follows is still read.
+    let src = "let v = switch a { case 1 { g(); { 2 } } default { 5 } };\nfn g() {}\n";
+    let (f, errors) = parse(lex(src).unwrap());
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(f.items.len(), 2);
+}

@@ -405,7 +405,9 @@ impl Parser {
             }
             if self.at(TokenKind::Comma) {
                 self.bump();
-                continue;
+                if !self.at(TokenKind::RBracket) {
+                    continue;
+                }
             }
             break;
         }
@@ -417,10 +419,40 @@ impl Parser {
         out
     }
 
+    /// `<'a, 'b>` after a function's or struct's name.
+    fn parse_lifetimes(&mut self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if !self.at(TokenKind::Lt) {
+            return out;
+        }
+        self.bump();
+        while self.at(TokenKind::Lifetime) {
+            let name = self.peek().text.clone().unwrap_or_default();
+            if out.contains(&name) {
+                self.err_here(&format!("duplicate lifetime '{name}'"));
+            }
+            self.bump();
+            out.push(name);
+            if !self.at(TokenKind::Comma) {
+                break;
+            }
+            self.bump();
+        }
+        if out.is_empty() {
+            self.err_here("expected a lifetime, as in <'a>");
+        }
+        self.expect(TokenKind::Gt, "'>'");
+        out
+    }
+
     fn parse_fn(&mut self, pub_: bool, extern_: bool) -> Option<FnDecl> {
         let start = self.bump().span; // fn
         let name = self.expect_ident()?;
         let tparams = self.parse_tparams();
+        let lifetimes = self.parse_lifetimes();
+        if !tparams.is_empty() && !lifetimes.is_empty() {
+            self.err_here("a generic function cannot declare lifetime parameters yet");
+        }
         self.expect(TokenKind::LParen, "'('");
         let mut params = Vec::new();
         while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
@@ -465,11 +497,15 @@ impl Parser {
                 blocking: false,
                 name,
                 tparams,
+                lifetimes,
                 params,
                 ret,
                 body: None,
                 span: span_between(start, end),
             });
+        }
+        if extern_ && !lifetimes.is_empty() {
+            self.err_here("an 'extern fn' that C calls cannot declare lifetime parameters");
         }
         let body = self.parse_block()?;
         let span = span_between(start, body.span);
@@ -479,6 +515,7 @@ impl Parser {
             blocking: false,
             name,
             tparams,
+            lifetimes,
             params,
             ret,
             body: Some(body),
@@ -489,7 +526,7 @@ impl Parser {
     fn parse_extern_struct(&mut self, pub_: bool) -> Option<StructDecl> {
         let mut s = self.parse_struct_as(pub_, false, true)?;
         s.extern_ = true;
-        if !s.tparams.is_empty() {
+        if !s.tparams.is_empty() || !s.lifetimes.is_empty() {
             self.err_here(
                 "an extern struct cannot have type or lifetime parameters: C has neither",
             );
@@ -512,6 +549,10 @@ impl Parser {
         self.bump(); // struct
         let name = self.expect_ident()?;
         let tparams = self.parse_tparams();
+        let lifetimes = self.parse_lifetimes();
+        if !tparams.is_empty() && !lifetimes.is_empty() {
+            self.err_here("a generic struct cannot declare lifetime parameters yet");
+        }
         let mut tag = None;
         if self.at(TokenKind::Tag) {
             if !extern_ {
@@ -566,6 +607,7 @@ impl Parser {
             tag,
             name,
             tparams,
+            lifetimes,
             fields,
             span: span_between(start, end),
         })
@@ -586,8 +628,33 @@ impl Parser {
                     continue;
                 }
             };
+            let mut payload = Vec::new();
+            if self.at(TokenKind::LParen) {
+                self.bump();
+                if self.at(TokenKind::RParen) {
+                    self.err_here(&format!(
+                        "variant '{vname}' has empty payload parentheses; omit '()' for a \
+                         unit variant"
+                    ));
+                }
+                while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+                    let Some(t) = self.parse_type() else { break };
+                    payload.push(t);
+                    if !self.at(TokenKind::Comma) {
+                        break;
+                    }
+                    self.bump();
+                }
+                self.expect(TokenKind::RParen, "')' to close variant payload types");
+            }
             let mut value = None;
             if self.at(TokenKind::Assign) {
+                if !payload.is_empty() {
+                    self.err_here(&format!(
+                        "enum variant '{vname}' cannot have both a payload and an explicit \
+                         '= N' value"
+                    ));
+                }
                 self.bump();
                 let neg = if self.at(TokenKind::Minus) {
                     self.bump();
@@ -612,6 +679,7 @@ impl Parser {
             let vend = self.peek().span;
             variants.push(EnumVariant {
                 name: vname,
+                payload,
                 value,
                 span: span_between(vstart, vend),
             });
@@ -663,9 +731,14 @@ impl Parser {
     // ---- types ----
 
     fn parse_type(&mut self) -> Option<Type> {
-        // Prefix: `&T`, `&mut T`, `own T`, `gc T`, `*T`, `*mut T`.
+        // Prefix: `&T`, `&'a T`, `&mut T`, `own T`, `gc T`, `*T`, `*mut T`.
         if self.at(TokenKind::Amp) {
             let start = self.bump().span;
+            let lt = if self.at(TokenKind::Lifetime) {
+                self.bump().text
+            } else {
+                None
+            };
             let mut_ = if self.at(TokenKind::KwMut) {
                 self.bump();
                 true
@@ -677,9 +750,9 @@ impl Parser {
             return Some(Type {
                 span,
                 kind: if mut_ {
-                    TypeKind::RefMut(Box::new(inner))
+                    TypeKind::RefMut(lt, Box::new(inner))
                 } else {
-                    TypeKind::Ref(Box::new(inner))
+                    TypeKind::Ref(lt, Box::new(inner))
                 },
             });
         }
@@ -699,11 +772,19 @@ impl Parser {
         }
         if self.at(TokenKind::Star) {
             let start = self.bump().span;
-            let inner = self.parse_type()?;
+            let mut_ = self.at(TokenKind::KwMut);
+            if mut_ {
+                self.bump();
+            }
+            let inner = Box::new(self.parse_type()?);
             let span = span_between(start, inner.span);
             return Some(Type {
                 span,
-                kind: TypeKind::Ptr(Box::new(inner)),
+                kind: if mut_ {
+                    TypeKind::PtrMut(inner)
+                } else {
+                    TypeKind::Ptr(inner)
+                },
             });
         }
         // `[T]` array type.
@@ -722,6 +803,8 @@ impl Parser {
                     self.err_here("a fixed array's length must be from 1 to 65536");
                 }
                 len = Some(n);
+            } else if self.at(TokenKind::Comma) {
+                self.bump(); // `[T,]`
             }
             self.expect(TokenKind::RBracket, "']'")?;
             let end = self.peek().span;
@@ -863,7 +946,7 @@ impl Parser {
 
     fn type_base_name(&mut self) -> Option<String> {
         // Dotted `pkg.Type` plus builtin keyword spellings.
-        let t = self.bump();
+        let t = self.peek().clone();
         let mut name = match t.kind {
             TokenKind::Ident => t.text.unwrap_or_default(),
             k if k.is_type_name() => k.name().trim_matches('\'').to_string(),
@@ -881,6 +964,7 @@ impl Parser {
                 return None;
             }
         };
+        self.bump(); // not before: a `}` here closes something
         while self.at(TokenKind::Dot) && self.peek2_kind() == TokenKind::Ident {
             self.bump(); // .
             let part = self.bump().text.unwrap_or_default();
@@ -1223,6 +1307,53 @@ impl Parser {
         })
     }
 
+    /// `when cond` after a `select` arm's call: a word only there. The
+    /// outer `None` is a guard that did not parse.
+    fn parse_when(&mut self) -> Option<Option<Expr>> {
+        if !self.at(TokenKind::Ident) || self.peek().text.as_deref() != Some("when") {
+            return Some(None);
+        }
+        self.bump();
+        self.parse_expr().map(Some)
+    }
+
+    /// The labels after `case` in a `switch`, up to the arm's `{`. A label
+    /// `Type.Variant(a, b)` binds names, so it stands alone and holds
+    /// nothing but names.
+    fn parse_case_labels(&mut self) -> Option<Vec<Expr>> {
+        let mut vals: Vec<Expr> = Vec::new();
+        loop {
+            let at = self.pos;
+            let label = self.parse_expr()?;
+            let binds = |e: &Expr| e.variant_pattern().is_some();
+            let bad_name = label.variant_pattern().is_some_and(|(_, args)| {
+                args.iter().any(
+                    |a| !matches!(&a.kind, ExprKind::Ident(n) if n != "none" && n != "nullptr"),
+                )
+            });
+            let not_alone = !vals.is_empty() && (binds(&label) || binds(&vals[0]));
+            vals.push(label);
+            let end = std::mem::replace(&mut self.pos, at); // errors point at the label
+            if bad_name {
+                self.err_here("switch pattern binding must be an identifier or '_'");
+            }
+            if not_alone {
+                self.err_here(
+                    "switch case with payload bindings cannot be combined with multiple labels",
+                );
+            }
+            self.pos = end;
+            if !self.at(TokenKind::Comma) {
+                break;
+            }
+            self.bump();
+            if self.at(TokenKind::LBrace) {
+                break; // `case 1, 2, {`
+            }
+        }
+        Some(vals)
+    }
+
     fn parse_select(&mut self, start: Span) -> Option<Stmt> {
         self.bump(); // select
         self.expect(TokenKind::LBrace, "'{'")?;
@@ -1245,6 +1376,7 @@ impl Parser {
                 let bind = self.expect_ident();
                 self.expect(TokenKind::Assign, "'='")?;
                 let ch = self.parse_expr()?;
+                let guard = self.parse_when()?;
                 let body = self.parse_block()?;
                 let span = span_between(cstart, body.span);
                 cases.push(SelectCase {
@@ -1252,11 +1384,13 @@ impl Parser {
                     bind,
                     ch,
                     val: None,
+                    guard,
                     body,
                     span,
                 });
             } else {
                 let ch = self.parse_expr()?;
+                let guard = self.parse_when()?;
                 let body = self.parse_block()?;
                 let span = span_between(cstart, body.span);
                 // A send arm parses as a call; keep channel + value split
@@ -1276,6 +1410,7 @@ impl Parser {
                     bind: None,
                     ch: ch_e,
                     val,
+                    guard,
                     body,
                     span,
                 });
@@ -1306,15 +1441,7 @@ impl Parser {
                 self.sync_stmt();
                 continue;
             }
-            let mut vals = Vec::new();
-            loop {
-                vals.push(self.parse_expr()?);
-                if self.at(TokenKind::Comma) {
-                    self.bump();
-                    continue;
-                }
-                break;
-            }
+            let vals = self.parse_case_labels()?;
             let body = self.parse_block()?;
             let span = span_between(cstart, body.span);
             cases.push(SwitchCase {
@@ -1980,6 +2107,26 @@ impl Parser {
         })
     }
 
+    /// `{ value }`, an arm of a `switch` used as a value: exactly one
+    /// expression, which may be another `switch`. Also returns where the
+    /// arm closes.
+    fn parse_arm_value(&mut self) -> Option<(Expr, Span)> {
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let value = self.parse_expr()?;
+        if !self.at(TokenKind::RBrace) {
+            self.err_here("expected '}': an arm of a 'switch' value holds one expression, no ';'");
+            let mut depth = 0u32; // on to this arm's own `}`
+            while !self.at(TokenKind::Eof) && (depth > 0 || !self.at(TokenKind::RBrace)) {
+                match self.bump().kind {
+                    TokenKind::LBrace => depth += 1,
+                    TokenKind::RBrace => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        Some((value, self.bump().span))
+    }
+
     fn parse_switch_expr(&mut self) -> Option<Expr> {
         let start = self.bump().span; // switch
         let scrut = self.parse_expr()?;
@@ -1990,22 +2137,7 @@ impl Parser {
             let cstart = self.peek().span;
             if self.at(TokenKind::KwDefault) {
                 self.bump();
-                let body = self.parse_block()?;
-                // Expression-switch default is a block yielding one value
-                // only in statement position; here take its single expr.
-                let expr = if body.stmts.len() == 1 {
-                    if let Stmt::Expr { expr, .. } = body.stmts.into_iter().next().unwrap() {
-                        expr
-                    } else {
-                        self.err_here("expected value in switch arm");
-                        return None;
-                    }
-                } else {
-                    // `default { "other" }` without `;` parses the block's
-                    // expression directly when possible.
-                    self.err_here("expected value in switch arm");
-                    return None;
-                };
+                let (expr, _) = self.parse_arm_value()?;
                 default = Some(Box::new(SwitchBody::Expr(expr)));
                 continue;
             }
@@ -2013,38 +2145,12 @@ impl Parser {
                 self.sync_stmt();
                 continue;
             }
-            let mut vals = Vec::new();
-            loop {
-                vals.push(self.parse_expr()?);
-                if self.at(TokenKind::Comma) {
-                    self.bump();
-                    continue;
-                }
-                break;
-            }
-            // Arm value is either `{ expr }` or a bare expression.
-            let arm = if self.at(TokenKind::LBrace) {
-                // Peek: `{ "ok" }` single-expr block.
-                let b = self.parse_block()?;
-                if b.stmts.len() == 1 {
-                    if let Stmt::Expr { expr, .. } = b.stmts.into_iter().next().unwrap() {
-                        SwitchBody::Expr(expr)
-                    } else {
-                        SwitchBody::Block(Block {
-                            stmts: vec![],
-                            span: b.span,
-                        })
-                    }
-                } else {
-                    SwitchBody::Block(b)
-                }
-            } else {
-                SwitchBody::Expr(self.parse_expr()?)
-            };
-            let span = span_between(cstart, switch_body_span(&arm));
+            let vals = self.parse_case_labels()?;
+            let (value, close) = self.parse_arm_value()?;
+            let span = span_between(cstart, close);
             cases.push(SwitchCase {
                 vals,
-                body: arm,
+                body: SwitchBody::Expr(value),
                 span,
             });
         }
@@ -2114,13 +2220,6 @@ fn stmt_span(s: &Stmt) -> Span {
     }
 }
 
-fn switch_body_span(b: &SwitchBody) -> Span {
-    match b {
-        SwitchBody::Block(block) => block.span,
-        SwitchBody::Expr(e) => e.span,
-    }
-}
-
 fn type_to_string(t: &Type) -> String {
     match &t.kind {
         TypeKind::Named(n) => n.clone(),
@@ -2135,11 +2234,14 @@ fn type_to_string(t: &Type) -> String {
         }
         TypeKind::Chan(i) => format!("chan[{}]", type_to_string(i)),
         TypeKind::Join(i) => format!("join[{}]", type_to_string(i)),
-        TypeKind::Ref(i) => format!("&{}", type_to_string(i)),
-        TypeKind::RefMut(i) => format!("&mut {}", type_to_string(i)),
+        TypeKind::Ref(lt, i) => format!("&{}{}", lifetime_prefix(lt), type_to_string(i)),
+        TypeKind::RefMut(lt, i) => {
+            format!("&{}mut {}", lifetime_prefix(lt), type_to_string(i))
+        }
         TypeKind::Own(i) => format!("own {}", type_to_string(i)),
         TypeKind::Gc(i) => format!("gc {}", type_to_string(i)),
         TypeKind::Ptr(i) => format!("*{}", type_to_string(i)),
+        TypeKind::PtrMut(i) => format!("*mut {}", type_to_string(i)),
         TypeKind::Fn {
             extern_,
             params,
