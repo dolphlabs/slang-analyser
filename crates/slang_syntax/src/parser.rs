@@ -37,6 +37,14 @@ pub struct Parser {
     no_range: bool,
 }
 
+/// What `else` binds the error to in a `guard let` or `if let`.
+#[derive(Default)]
+struct ElseBinding {
+    name: Option<String>,
+    span: Option<Span>,
+    expr: Option<Expr>,
+}
+
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
         Self {
@@ -1033,34 +1041,76 @@ impl Parser {
         })
     }
 
+    /// The optional error binding after `else`: `|e|` or `let e = err_of(x)`.
+    /// Mirrors `parse_else_err_binding` in slang's `src/parser.c`. A malformed
+    /// `|e|` is reported and skipped, so the else block still parses.
+    fn parse_else_binding(&mut self) -> Option<ElseBinding> {
+        let mut bind = ElseBinding::default();
+        match self.peek_kind() {
+            TokenKind::KwLet => {
+                self.bump();
+                bind.span = Some(self.peek().span);
+                bind.name = self.expect_ident();
+                self.expect(TokenKind::Assign, "'='")?;
+                bind.expr = Some(self.parse_expr()?);
+            }
+            TokenKind::OrOr => {
+                self.err_here(
+                    "empty error binding '||': write 'else |e| { ... }' or 'else { ... }'",
+                );
+                self.bump();
+            }
+            TokenKind::Pipe => {
+                self.bump();
+                let t = self.peek().clone();
+                if t.kind == TokenKind::Ident {
+                    self.bump();
+                    bind.name = t.text;
+                    bind.span = Some(t.span);
+                } else {
+                    let got = t.kind.name();
+                    self.err_here(&format!(
+                        "expected an error variable name, got {got}; write 'else |e| {{ ... }}'"
+                    ));
+                    // `|in|`: step over the bad name to its closing `|`.
+                    if self.peek2_kind() == TokenKind::Pipe {
+                        self.bump();
+                    }
+                }
+                if self.at(TokenKind::Pipe) {
+                    self.bump();
+                } else if let Some(name) = &bind.name {
+                    let msg = format!("expected closing '|' after error variable '{name}'");
+                    self.err_here(&msg);
+                }
+            }
+            _ => {}
+        }
+        Some(bind)
+    }
+
     fn parse_guard(&mut self, start: Span) -> Option<Stmt> {
         self.bump(); // guard
-                     // `guard cond else { }` or `guard let x = e [else let e2 = ...] { }`.
+                     // `guard cond else { }` or `guard let x = e else [|e2| | let e2 = ...] { }`.
         if self.at(TokenKind::KwLet) {
             self.bump();
             let name = self.expect_ident()?;
             self.expect(TokenKind::Assign, "'='")?;
             let expr = self.parse_expr()?;
-            let mut err_name = None;
-            let mut err_expr = None;
             if !self.at(TokenKind::KwElse) {
                 self.err_here("expected 'else'");
                 return None;
             }
             self.bump(); // else
-            if self.at(TokenKind::KwLet) {
-                self.bump();
-                err_name = self.expect_ident();
-                self.expect(TokenKind::Assign, "'='")?;
-                err_expr = Some(self.parse_expr()?);
-            }
+            let bind = self.parse_else_binding()?;
             let body = self.parse_block()?;
             let span = span_between(start, body.span);
             return Some(Stmt::GuardLet {
                 name,
                 expr,
-                err_name,
-                err_expr,
+                err_name: bind.name,
+                err_span: bind.span,
+                err_expr: bind.expr,
                 body,
                 span,
             });
@@ -1081,18 +1131,11 @@ impl Parser {
             self.expect(TokenKind::Assign, "'='")?;
             let expr = self.parse_expr()?;
             let then = self.parse_block()?;
-            let mut err_name = None;
-            let mut err_expr = None;
+            let mut bind = ElseBinding::default();
             let mut else_ = None;
             if self.at(TokenKind::KwElse) {
                 self.bump();
-                if self.at(TokenKind::KwLet) {
-                    self.bump();
-                    err_name = self.expect_ident();
-                    self.expect(TokenKind::Assign, "'='")?;
-                    err_expr = Some(self.parse_expr()?);
-                    else_ = Some(self.parse_block()?);
-                } else if self.at(TokenKind::KwIf) {
+                if self.at(TokenKind::KwIf) {
                     let s = self.peek().span;
                     let nested = self.parse_if(s)?;
                     else_ = Some(Block {
@@ -1100,6 +1143,7 @@ impl Parser {
                         span: s,
                     });
                 } else {
+                    bind = self.parse_else_binding()?;
                     else_ = Some(self.parse_block()?);
                 }
             }
@@ -1108,8 +1152,9 @@ impl Parser {
                 name,
                 expr,
                 then,
-                err_name,
-                err_expr,
+                err_name: bind.name,
+                err_span: bind.span,
+                err_expr: bind.expr,
                 else_,
                 span,
             });

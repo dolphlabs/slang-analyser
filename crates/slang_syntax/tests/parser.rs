@@ -243,3 +243,59 @@ fn should_read_a_whole_expression_after_a_range() {
     assert!(matches!(&end.kind, slang_syntax::ExprKind::Binary { op, .. } if op == "-"));
     assert_eq!(f.body.len(), 2);
 }
+
+#[test]
+fn should_parse_else_error_binding() {
+    use slang_syntax::Stmt;
+    let src = "guard let a = r else |e| { panic(e); }\n\
+               if let b = r { f(b); } else |why| { f(why); }\n\
+               guard let c = r else let old = err_of(r) { panic(old); }\n";
+    let f = parse_src(src);
+    let [Stmt::GuardLet {
+        err_name: Some(e),
+        err_span: Some(span),
+        err_expr: None,
+        ..
+    }, Stmt::IfLet {
+        err_name: Some(why),
+        err_expr: None,
+        else_: Some(_),
+        ..
+    }, Stmt::GuardLet {
+        err_name: Some(old),
+        err_expr: Some(_),
+        ..
+    }] = f.body.as_slice()
+    else {
+        panic!("{:?}", f.body);
+    };
+    assert_eq!(
+        (e.as_str(), why.as_str(), old.as_str()),
+        ("e", "why", "old")
+    );
+    assert_eq!(&src[span.offset..span.offset + span.len], "e");
+}
+
+#[test]
+fn should_reject_malformed_else_binding_and_keep_the_statement() {
+    // The same shapes as slang's `tests/fail_guard_else_bind_*`.
+    for (bind, want) in [
+        ("||", "empty error binding"),
+        ("| |", "expected an error variable name"),
+        ("|in|", "expected an error variable name"),
+        ("|5|", "expected an error variable name"),
+        ("|e", "expected closing '|'"),
+        ("|", "expected an error variable name"),
+    ] {
+        for head in ["guard let x = r", "if let x = r { }"] {
+            let src = format!("fn f() {{\n    {head} else {bind} {{ return; }}\n    g();\n}}\n");
+            let (f, errors) = parse(lex(&src).unwrap());
+            assert_eq!(errors.len(), 1, "{src}: {errors:?}");
+            assert!(errors[0].message.contains(want), "{src}: {errors:?}");
+            let slang_syntax::Item::Fn(func) = &f.items[0] else {
+                panic!("{src}");
+            };
+            assert_eq!(func.body.as_ref().unwrap().stmts.len(), 2, "{src}");
+        }
+    }
+}

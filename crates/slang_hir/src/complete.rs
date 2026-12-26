@@ -221,6 +221,16 @@ fn context_at(src: &str, offset: usize) -> Context {
     while p > 0 && matches!(b[p - 1], b' ' | b'\t') {
         p -= 1;
     }
+    // `else |e` names the error, like a `let`.
+    if p > 0 && b[p - 1] == b'|' {
+        let before = src[..p - 1].trim_end_matches([' ', '\t']);
+        if before
+            .strip_suffix("else")
+            .is_some_and(|h| !h.bytes().next_back().is_some_and(is_ident_byte))
+        {
+            return Context::Nothing;
+        }
+    }
     let word_end = p;
     while p > 0 && is_ident_byte(b[p - 1]) {
         p -= 1;
@@ -616,6 +626,12 @@ mod tests {
         assert_eq!(context_at(src, src.len()), Context::Nothing);
         let src = "fn ";
         assert_eq!(context_at(src, src.len()), Context::Nothing);
+        for src in ["guard let v = r else |", "} else |er"] {
+            assert_eq!(context_at(src, src.len()), Context::Nothing, "{src}");
+        }
+        for src in ["a | b", "orelse | b", "guard let v = r else |e| { pa"] {
+            assert_eq!(context_at(src, src.len()), Context::Scope, "{src}");
+        }
     }
 
     #[test]

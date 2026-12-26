@@ -4,7 +4,7 @@
 //! inference) and completion, so the two can never disagree about what
 //! is in scope. Rules mirror slangc (`src/codegen/stmt.c` scoping, and
 //! `src/codegen/program.c` `emit_globals` for top-level `let`s, checked
-//! against slang `ec4a417f`):
+//! against slang `ec4a417f`; `else |e|` against `39b3840b`):
 //!
 //! - A binding is never visible inside its own initializer: in
 //!   `let x = x.y;` the right-hand `x` is the *previous* `x`. Besides
@@ -18,7 +18,9 @@
 //!   functions cannot see them. Top-level `let`s of any other package are
 //!   package globals, visible inside every function of that package.
 
-use crate::{bracket_content, fn_end, map_value, type_string, unwrap_single, Db, FileData};
+use crate::{
+    bracket_content, fn_end, map_value, result_parts, type_string, unwrap_single, Db, FileData,
+};
 use slang_syntax::{Block, Else, Expr, FnDecl, Item, Span, Stmt, SwitchBody, Type};
 
 /// Where a binding's type comes from. Resolved lazily so that a lookup
@@ -33,6 +35,8 @@ pub(crate) enum TypeSrc<'a> {
     Fixed(&'static str),
     /// `guard let` / `if let`: the `T` of `opt[T]` / `result[T, E]`.
     Unwrap(&'a Expr),
+    /// `else |e|`: the `E` of the matched `result[T, E]`.
+    UnwrapErr(&'a Expr),
     /// First `for` name: the element (or map key) of the iterable.
     Elem(&'a Expr),
     /// Second `for` name over a map: the value type.
@@ -72,6 +76,30 @@ fn within(span: &Span, offset: usize) -> bool {
 /// including) the expression the binding is computed from.
 fn at_decl_site(mode: Mode, stmt: &Span, rhs: &Expr, offset: usize) -> bool {
     mode == Mode::Lookup && stmt.offset <= offset && offset < rhs.span.offset
+}
+
+/// `at_decl_site` for an error name. `else |e|` has no initializer of its
+/// own, so only the name itself counts.
+fn at_err_site(mode: Mode, stmt: &Span, name: &Span, init: Option<&Expr>, offset: usize) -> bool {
+    match init {
+        Some(ee) => at_decl_site(mode, stmt, ee, offset),
+        None => mode == Mode::Lookup && within(name, offset),
+    }
+}
+
+/// The binding made by `else |name|` or `else let name = init`, where
+/// `matched` is the value the `guard let` / `if let` unwraps.
+fn err_binding<'a>(
+    name: &'a str,
+    span: &Span,
+    init: Option<&'a Expr>,
+    matched: &'a Expr,
+) -> Binding<'a> {
+    Binding {
+        name,
+        line: span.line,
+        src: init.map_or(TypeSrc::UnwrapErr(matched), TypeSrc::Init),
+    }
 }
 
 pub(crate) fn stmt_span(s: &Stmt) -> &Span {
@@ -268,19 +296,18 @@ fn walk_stmt<'a>(s: &'a Stmt, offset: usize, mode: Mode, out: &mut Vec<Binding<'
             name,
             expr,
             err_name,
+            err_span,
             err_expr,
             body,
             span,
         } => {
             // The diverging else block sees the error binding only; the
             // unwrapped value is bound after the whole guard statement.
-            if let (Some(en), Some(ee)) = (err_name, err_expr) {
-                if within(&body.span, offset) || at_decl_site(mode, span, ee, offset) {
-                    out.push(Binding {
-                        name: en,
-                        line: span.line,
-                        src: TypeSrc::Init(ee),
-                    });
+            if let (Some(en), Some(es)) = (err_name, err_span) {
+                if within(&body.span, offset)
+                    || at_err_site(mode, span, es, err_expr.as_ref(), offset)
+                {
+                    out.push(err_binding(en, es, err_expr.as_ref(), expr));
                 }
             }
             if within(&body.span, offset) {
@@ -298,6 +325,7 @@ fn walk_stmt<'a>(s: &'a Stmt, offset: usize, mode: Mode, out: &mut Vec<Binding<'
             expr,
             then,
             err_name,
+            err_span,
             err_expr,
             else_,
             span,
@@ -310,14 +338,10 @@ fn walk_stmt<'a>(s: &'a Stmt, offset: usize, mode: Mode, out: &mut Vec<Binding<'
                 });
                 walk_block(then, offset, mode, out);
             }
-            if let (Some(en), Some(ee)) = (err_name, err_expr) {
+            if let (Some(en), Some(es)) = (err_name, err_span) {
                 let in_else = else_.as_ref().is_some_and(|eb| within(&eb.span, offset));
-                if in_else || at_decl_site(mode, span, ee, offset) {
-                    out.push(Binding {
-                        name: en,
-                        line: span.line,
-                        src: TypeSrc::Init(ee),
-                    });
+                if in_else || at_err_site(mode, span, es, err_expr.as_ref(), offset) {
+                    out.push(err_binding(en, es, err_expr.as_ref(), expr));
                 }
             }
             if let Some(eb) = else_ {
@@ -373,6 +397,11 @@ impl Db {
             TypeSrc::Unwrap(e) => {
                 let t = self.infer_expr(fd, e, e.span.offset);
                 unwrap_single(&self.chase(fd, t, b.name, e.span.offset))
+            }
+            TypeSrc::UnwrapErr(e) => {
+                let t = self.infer_expr(fd, e, e.span.offset);
+                let t = self.chase(fd, t, b.name, e.span.offset);
+                result_parts(&t).map_or_else(|| "{unknown}".to_string(), |(_, err)| err)
             }
             TypeSrc::Elem(e) => self.iter_elem_type(fd, e, e.span.offset),
             TypeSrc::MapVal(e) => {
@@ -445,5 +474,69 @@ mod tests {
     fn should_scope_guard_binding_after_statement_only() {
         let src = "fn g() -> opt[int] {\n    return none;\n}\nfn f() -> int {\n    guard let v = g() else {\n        return 0;\n    }\n    return v;\n}\n";
         assert_eq!(hover_ty(src, "return v", 7).as_deref(), Some("int"));
+    }
+
+    const ELSE_BIND: &str = "struct Bad { code: int }
+fn g() -> result[int, Bad] {
+    return ok(1);
+}
+fn f() -> int {
+    if let v = g() {
+        println(v);
+    }
+    else |why| {
+        println(why.code);
+    }
+    guard let n = g() else |e| {
+        panic(e.code);
+    }
+    return n;
+}
+";
+
+    #[test]
+    fn should_type_else_binding_as_the_result_error() {
+        for (needle, delta, want) in [
+            ("|why|", 1, "Bad"),
+            ("println(why", 8, "Bad"),
+            ("why.code", 4, "int"),
+            ("|e|", 1, "Bad"),
+            ("panic(e", 6, "Bad"),
+            ("return n", 7, "int"),
+        ] {
+            assert_eq!(
+                hover_ty(ELSE_BIND, needle, delta).as_deref(),
+                Some(want),
+                "{needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_scope_else_binding_to_its_block() {
+        let path = PathBuf::from("main.sl");
+        let db = Db::load_single("main", &path, ELSE_BIND).unwrap();
+        let names = |needle: &str| {
+            let off = ELSE_BIND.find(needle).unwrap();
+            db.completions(&path, ELSE_BIND, off)
+                .into_iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>()
+        };
+        let has = |needle: &str, name: &str| names(needle).iter().any(|n| n == name);
+        assert!(has("println(why", "why") && !has("println(why", "v"));
+        assert!(has("panic(e", "e") && !has("panic(e", "n"));
+        assert!(!has("return n", "e") && !has("return n", "why"));
+    }
+
+    #[test]
+    fn should_go_to_the_line_of_the_else_binding() {
+        // `why` is written three lines below the `if let` it belongs to.
+        let path = PathBuf::from("main.sl");
+        let db = Db::load_single("main", &path, ELSE_BIND).unwrap();
+        let loc = db
+            .goto_def(&path, ELSE_BIND.find("why.code").unwrap())
+            .unwrap();
+        assert_eq!(loc.line, 9);
     }
 }
