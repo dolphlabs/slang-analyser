@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
 
 - `else |e|` on `guard let` and `if let` parses and formats, and the name
   hovers, completes and goes to its definition with the `result`'s error type.
