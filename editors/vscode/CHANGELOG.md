@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `else |e|` on `guard let` and `if let` parses and formats, and the name
+  hovers, completes and goes to its definition with the `result`'s error type.
+  Files using it showed errors and could not be formatted.
+
 ## 0.2.2
 
 - `blocking extern fn` parses, formats and highlights. `blocking` stays free

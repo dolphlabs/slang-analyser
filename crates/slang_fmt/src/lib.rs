@@ -391,6 +391,18 @@ fn stmt_span(s: &Stmt) -> Span {
     }
 }
 
+/// ` |e|` or ` let e = err_of(x)`, whichever the source wrote.
+fn fmt_else_binding(p: &mut Printer, name: Option<&str>, expr: Option<&Expr>) {
+    match (name, expr) {
+        (Some(e), Some(ee)) => {
+            p.out.push_str(&format!(" let {e} = "));
+            fmt_expr(p, ee, 0);
+        }
+        (Some(e), None) => p.out.push_str(&format!(" |{e}|")),
+        (None, _) => {}
+    }
+}
+
 fn fmt_stmt(p: &mut Printer, s: &Stmt) {
     p.pad();
     fmt_stmt_inline(p, s);
@@ -506,15 +518,8 @@ fn fmt_stmt_inline(p: &mut Printer, s: &Stmt) {
             p.out.push_str(&format!("guard let {name} = "));
             fmt_expr(p, expr, 0);
             p.out.push_str(" else");
-            if let Some(e) = err_name {
-                p.out.push_str(&format!(" let {e} = "));
-                if let Some(ee) = err_expr {
-                    fmt_expr(p, ee, 0);
-                }
-                p.out.push(' ');
-            } else {
-                p.out.push(' ');
-            }
+            fmt_else_binding(p, err_name.as_deref(), err_expr.as_ref());
+            p.out.push(' ');
             fmt_block(p, body);
         }
         Stmt::Defer { call, .. } => {
@@ -542,15 +547,8 @@ fn fmt_stmt_inline(p: &mut Printer, s: &Stmt) {
             fmt_block(p, then);
             if err_name.is_some() || else_.is_some() {
                 p.out.push_str(" else");
-                if let Some(e) = err_name {
-                    p.out.push_str(&format!(" let {e} = "));
-                    if let Some(ee) = err_expr {
-                        fmt_expr(p, ee, 0);
-                    }
-                    p.out.push(' ');
-                } else {
-                    p.out.push(' ');
-                }
+                fmt_else_binding(p, err_name.as_deref(), err_expr.as_ref());
+                p.out.push(' ');
                 if let Some(b) = else_ {
                     fmt_block(p, b);
                 }
@@ -1026,6 +1024,21 @@ mod tests {
         assert!(!same_program(&file, 0, "let a = ;"));
         let (file, _) = parse(lex_with_comments("f(); let a = 1;").unwrap().0);
         assert!(!same_program(&file, 0, "let a = 1; f();"));
+    }
+
+    #[test]
+    fn should_keep_the_else_binding_form() {
+        let out = fmt(
+            "guard let a=r else|e|{panic(e);}\nif let b=r{f(b);}else |e|{f(e);}\n\
+             guard let c=r else let e=err_of(r){panic(e);}\n",
+        );
+        assert_eq!(
+            out,
+            "guard let a = r else |e| {\n    panic(e);\n}\n\
+             if let b = r {\n    f(b);\n} else |e| {\n    f(e);\n}\n\
+             guard let c = r else let e = err_of(r) {\n    panic(e);\n}\n"
+        );
+        assert_eq!(format(&out).unwrap(), out);
     }
 
     #[test]

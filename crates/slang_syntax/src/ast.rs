@@ -213,7 +213,12 @@ pub enum Stmt {
     GuardLet {
         name: String,
         expr: Expr,
+        /// The error name of `else |e|` or `else let e = err_of(..)`.
         err_name: Option<String>,
+        /// Where `err_name` is written.
+        err_span: Option<Span>,
+        /// Only the `else let` form has one; `else |e|` binds the error
+        /// of `expr` itself.
         err_expr: Option<Expr>,
         body: Block,
         span: Span,
@@ -230,7 +235,12 @@ pub enum Stmt {
         name: String,
         expr: Expr,
         then: Block,
+        /// The error name of `else |e|` or `else let e = err_of(..)`.
         err_name: Option<String>,
+        /// Where `err_name` is written.
+        err_span: Option<Span>,
+        /// Only the `else let` form has one; `else |e|` binds the error
+        /// of `expr` itself.
         err_expr: Option<Expr>,
         else_: Option<Block>,
         span: Span,
