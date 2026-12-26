@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
 - `blocking extern fn` parses, formats and highlights. `blocking` stays free
   as a name, as in slangc.
@@ -20,6 +20,9 @@
   and `a ?? b ?? c` groups from the right, as in slangc.
 
 ## 0.2.1
+
+Never published: its release build did not finish. 0.2.2 is the first version
+with these changes.
 
 - Synced native package signatures with `slang v0.3.3` (503 signatures across 17
   packages, up from 160): adds `math`, `math/vec`, `unicode`, `compress`
