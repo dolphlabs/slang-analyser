@@ -4,6 +4,12 @@
 
 - `blocking extern fn` parses, formats and highlights. `blocking` stays free
   as a name, as in slangc.
+- C interop: `extern struct`, `[T; N]`, `extern fn(..)` types, an `extern fn`
+  with a body, and `include "x.h"` parse, format and highlight. The `c`
+  package's functions complete and hover.
+- Fix: struct tags (`` `json:"name"` ``). A file with one had no analysis at
+  all, and could not be formatted.
+- Fix: `pub extern fn` is offered to the packages that import it.
 
 ## 0.2.1
 

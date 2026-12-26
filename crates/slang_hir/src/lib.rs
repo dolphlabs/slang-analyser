@@ -45,7 +45,7 @@ pub struct FuncSym {
     pub params: Vec<(String, String)>,
     pub ret: Option<String>,
     pub docs: String,
-    /// Callable from other packages: `pub`, not `extern`, not a method
+    /// Callable from other packages: `pub`, not a method
     /// (slangc `core.c` `sig_find_pub`).
     pub exported: bool,
 }
@@ -428,7 +428,7 @@ impl Db {
                             .collect(),
                         ret: f.ret.as_ref().map(type_string),
                         docs: docs.get(&f.span.line).cloned().unwrap_or_default(),
-                        exported: f.pub_ && !f.extern_,
+                        exported: f.pub_,
                     };
                     self.funcs
                         .entry((package.to_string(), f.name.clone()))
@@ -996,9 +996,10 @@ fn item_lines(file: &File) -> Vec<u32> {
     let mut out = Vec::with_capacity(file.items.len());
     for i in &file.items {
         match i {
-            Item::Import { span, .. } | Item::Link { span, .. } | Item::Let { span, .. } => {
-                out.push(span.line)
-            }
+            Item::Import { span, .. }
+            | Item::Link { span, .. }
+            | Item::Include { span, .. }
+            | Item::Let { span, .. } => out.push(span.line),
             Item::Fn(f) => out.push(f.span.line),
             Item::Struct(s) => out.push(s.span.line),
             Item::Impl(i) => {
@@ -1015,6 +1016,7 @@ fn type_string(t: &Type) -> String {
     match &t.kind {
         TypeKind::Named(n) => n.clone(),
         TypeKind::Array(i) => format!("[{}]", type_string(i)),
+        TypeKind::Fixed(i, n) => format!("[{}; {n}]", type_string(i)),
         TypeKind::Map { key, val } => format!("map[{}]{}", type_string(key), type_string(val)),
         TypeKind::Opt(i) => format!("opt[{}]", type_string(i)),
         TypeKind::Result { ok, err } => {
@@ -1027,15 +1029,20 @@ fn type_string(t: &Type) -> String {
         TypeKind::Own(i) => format!("own {}", type_string(i)),
         TypeKind::Gc(i) => format!("gc {}", type_string(i)),
         TypeKind::Ptr(i) => format!("*{}", type_string(i)),
-        TypeKind::Fn { params, ret } => {
+        TypeKind::Fn {
+            extern_,
+            params,
+            ret,
+        } => {
+            let c = if *extern_ { "extern " } else { "" };
             let ps = params
                 .iter()
                 .map(type_string)
                 .collect::<Vec<_>>()
                 .join(", ");
             match ret {
-                Some(r) => format!("fn({ps}) -> {}", type_string(r)),
-                None => format!("fn({ps})"),
+                Some(r) => format!("{c}fn({ps}) -> {}", type_string(r)),
+                None => format!("{c}fn({ps})"),
             }
         }
     }
@@ -1462,6 +1469,10 @@ fn generic_base(ty: &str) -> &str {
         .trim_start_matches("own ")
         .trim_start_matches("gc ")
         .trim_start_matches('*');
+    // `ptr[Tm]`, C's memory: its fields are Tm's
+    if let Some(inner) = t.strip_prefix("ptr[").and_then(|r| r.strip_suffix(']')) {
+        return generic_base(inner);
+    }
     t.split('[').next().unwrap_or(t)
 }
 

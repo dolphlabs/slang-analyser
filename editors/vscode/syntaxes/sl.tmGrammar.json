@@ -83,6 +83,10 @@
                 },
                 {
                     "name": "keyword.control.slang",
+                    "match": "^\\s*include(?=\\s+\")"
+                },
+                {
+                    "name": "keyword.control.slang",
                     "match": "\\b(let|fn|if|else|while|return|for|in|guard|switch|case|default|break|continue|spawn|select|as|import|pub|struct|enum|impl|gc|own|mut|extern|link|unsafe)\\b"
                 },
                 {

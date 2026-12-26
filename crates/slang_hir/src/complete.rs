@@ -792,6 +792,21 @@ fn run(count: int) -> int {
     }
 
     #[test]
+    fn should_offer_c_struct_fields_and_c_package() {
+        let src = "import \"c\";\nextern struct Tm `c:\"struct tm\"` { sec: i32, pad: [u8; 4] }\nfn f(t: ptr[Tm]) {\n    t.;\n    c.;\n}\n";
+        let path = PathBuf::from("main.sl");
+        let db = Db::load_single("main", &path, src).unwrap();
+        let cur = src.find("t.;").unwrap() + 2;
+        let items = db.completions(&path, src, cur);
+        assert_eq!(labels(&items), vec!["sec", "pad"]);
+        assert_eq!(find(&items, "pad").detail, "[u8; 4]");
+        let cur = src.find("c.;").unwrap() + 2;
+        let items = db.completions(&path, src, cur);
+        assert_eq!(find(&items, "str").detail, "fn str(rawptr) -> opt[str]");
+        find(&items, "hold");
+    }
+
+    #[test]
     fn should_not_offer_entry_top_level_let_inside_function() {
         let src = "let LIMIT = 10;\nfn f() -> int {\n    \n}\n";
         let path = PathBuf::from("main.sl");
@@ -812,7 +827,7 @@ fn run(count: int) -> int {
         std::fs::write(root.join("slang.project"), "name app\nversion 0.1.0\n").unwrap();
         std::fs::write(
             lib.join("geo.sl"),
-            "// Distance between points.\npub fn dist(a: int, b: int) -> int {\n    return a - b;\n}\nfn hidden() {}\npub let ORIGIN = 0;\nlet SECRET = 1;\npub enum Axis {\n    X,\n    Y,\n}\nenum Private {\n    A,\n}\n",
+            "// Distance between points.\npub fn dist(a: int, b: int) -> int {\n    return a - b;\n}\npub extern fn hypot(a: float, b: float) -> float;\nextern fn fabs(a: float) -> float;\nfn hidden() {}\npub let ORIGIN = 0;\nlet SECRET = 1;\npub enum Axis {\n    X,\n    Y,\n}\nenum Private {\n    A,\n}\n",
         )
         .unwrap();
         let main = root.join("main.sl");
@@ -821,7 +836,7 @@ fn run(count: int) -> int {
         let db = Db::load(&root).unwrap();
         let cur = src.find("geo.\n").unwrap() + 4;
         let items = db.completions(&main, src, cur);
-        assert_eq!(labels(&items), vec!["Axis", "ORIGIN", "dist"]);
+        assert_eq!(labels(&items), vec!["Axis", "ORIGIN", "dist", "hypot"]);
         assert_eq!(find(&items, "dist").docs, "Distance between points.");
         // The import binding itself is offered in scope position.
         let scope = db.completions(&main, src, cur - 4);

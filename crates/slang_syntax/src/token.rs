@@ -7,6 +7,8 @@ pub enum TokenKind {
     Float,
     String,
     Bytes,
+    /// `` `json:"name"` ``: a struct field's or an extern struct's tag.
+    Tag,
     // keywords
     KwLet,
     KwFn,
@@ -225,6 +227,7 @@ impl TokenKind {
             TokenKind::LBrace => "'{'",
             TokenKind::RBrace => "'}'",
             TokenKind::Comma => "','",
+            TokenKind::Tag => "struct tag",
             TokenKind::Semi => "';'",
             TokenKind::Colon => "':'",
             TokenKind::LBracket => "'['",

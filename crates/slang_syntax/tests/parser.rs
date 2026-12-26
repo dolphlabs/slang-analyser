@@ -150,3 +150,69 @@ fn should_reject_blocking_slang_fn_and_recover() {
     assert!(errors[0].message.contains("blocking extern fn"));
     assert_eq!(f.items.len(), 2);
 }
+
+#[test]
+fn should_parse_extern_struct_tags_and_include() {
+    let f = parse_src(
+        "include \"time.h\";\nextern struct Tm `c:\"struct tm\"` {\n    sec: i32 `c:\"tm_sec\"`,\n    pad: [u8; 16],\n    done: extern fn(rawptr, i32),\n}\nlet include = 1;\ninclude = 2;\n",
+    );
+    assert!(
+        matches!(&f.items[0], slang_syntax::Item::Include { header, .. } if header == "time.h")
+    );
+    let slang_syntax::Item::Struct(s) = &f.items[1] else {
+        panic!("not a struct: {:?}", f.items[1]);
+    };
+    assert!(s.extern_ && s.tag.as_deref() == Some("c:\"struct tm\""));
+    assert_eq!(s.fields[0].tag.as_deref(), Some("c:\"tm_sec\""));
+    assert!(matches!(
+        s.fields[1].ty.kind,
+        slang_syntax::TypeKind::Fixed(_, 16)
+    ));
+    assert!(matches!(
+        s.fields[2].ty.kind,
+        slang_syntax::TypeKind::Fn { extern_: true, .. }
+    ));
+    assert_eq!(f.body.len(), 1);
+}
+
+#[test]
+fn should_parse_exported_fn_with_a_body() {
+    let f = parse_src("extern fn twice(n: int) -> int { return n * 2; }\nfn g() {}\n");
+    assert!(matches!(&f.items[0], slang_syntax::Item::Fn(f) if f.extern_ && f.body.is_some()));
+    assert_eq!(f.items.len(), 2);
+}
+
+#[test]
+fn should_reject_what_slangc_rejects_and_recover() {
+    for (src, want) in [
+        (
+            "struct S `c:\"s\"` { a: int }\nfn g() {}\n",
+            "only an extern struct",
+        ),
+        ("extern struct S { }\nfn g() {}\n", "has no fields"),
+        (
+            "extern struct S[T] { a: T }\nfn g() {}\n",
+            "cannot have type",
+        ),
+        (
+            "extern struct S { a: [u8; 0] }\nfn g() {}\n",
+            "from 1 to 65536",
+        ),
+        ("extern struct S { a: [u8; n] }\nfn g() {}\n", "a number"),
+        (
+            "blocking extern fn f() { }\nfn g() {}\n",
+            "may wait as it is",
+        ),
+        ("include \"\";\nfn g() {}\n", "include takes a C header"),
+    ] {
+        let (f, errors) = slang_syntax::parse(slang_syntax::lex(src).unwrap());
+        assert!(errors[0].message.contains(want), "{src}: {errors:?}");
+        assert!(
+            f.items
+                .iter()
+                .any(|i| matches!(i, slang_syntax::Item::Fn(f) if f.name == "g")),
+            "{src}"
+        );
+    }
+    assert!(slang_syntax::lex("struct S { a: int `json }\n").is_err());
+}

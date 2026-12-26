@@ -463,6 +463,32 @@ impl<'a> Lexer<'a> {
             }
             return Ok(Some(self.single(TokenKind::DotDot, start, line, 2)));
         }
+        if c == b'`' {
+            // A raw tag on one line, as in lexer.c.
+            self.pos += 1;
+            let text_start = self.pos;
+            while !matches!(self.peek(0), 0 | b'\n' | b'`') {
+                self.pos += 1;
+            }
+            if self.peek(0) != b'`' {
+                return Err(self.err("unterminated struct tag (missing closing '`')"));
+            }
+            let text = String::from_utf8_lossy(&self.src[text_start..self.pos]).to_string();
+            self.pos += 1;
+            return Ok(Some(Token {
+                kind: TokenKind::Tag,
+                text: Some(text),
+                int_val: 0,
+                big_u64: false,
+                float_val: 0.0,
+                bytes: None,
+                span: Span {
+                    offset: start,
+                    len: self.pos - start,
+                    line,
+                },
+            }));
+        }
         if c == b'\'' && is_ident_start(self.peek(1)) {
             self.pos += 1;
             let name_start = self.pos;
