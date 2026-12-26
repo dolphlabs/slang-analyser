@@ -1333,7 +1333,9 @@ impl Db {
             | Stmt::Unsafe { body, .. } => {
                 self.collect_hints(fd, body, out);
             }
-            Stmt::GuardLet { body, .. } => self.collect_hints(fd, body, out),
+            Stmt::Guard { body, .. } | Stmt::GuardLet { body, .. } => {
+                self.collect_hints(fd, body, out)
+            }
             Stmt::IfLet { then, else_, .. } => {
                 self.collect_hints(fd, then, out);
                 if let Some(b) = else_ {

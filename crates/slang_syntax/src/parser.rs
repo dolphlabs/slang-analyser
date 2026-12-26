@@ -200,8 +200,10 @@ impl Parser {
                     | Stmt::Return { .. }
                     | Stmt::Break { .. }
                     | Stmt::Continue { .. }
+                    | Stmt::Guard { .. }
                     | Stmt::GuardLet { .. }
                     | Stmt::Spawn { .. }
+                    | Stmt::Defer { .. }
                     | Stmt::IfLet { .. }
                     | Stmt::Select { .. }
                     | Stmt::Switch { .. }
@@ -971,6 +973,32 @@ impl Parser {
                     span: span_between(start, end),
                 })
             }
+            // Mirrors slangc's parse_defer_stmt.
+            TokenKind::KwDefer => {
+                let kw = self.bump().span;
+                let call = self.parse_expr()?;
+                if !matches!(
+                    call.kind,
+                    ExprKind::Call { .. } | ExprKind::MethodCall { .. }
+                ) {
+                    self.errors.push(ParseError {
+                        message: "'defer' requires a function or method call, e.g. \
+                                  'defer close(fd);' or 'defer conn.close();'"
+                            .into(),
+                        line: kw.line,
+                        offset: kw.offset,
+                    });
+                }
+                let end = if self.at(TokenKind::Semi) {
+                    self.bump().span
+                } else {
+                    call.span
+                };
+                Some(Stmt::Defer {
+                    call,
+                    span: span_between(start, end),
+                })
+            }
             TokenKind::KwSelect => self.parse_select(start),
             TokenKind::KwSwitch => self.parse_switch_stmt(start),
             TokenKind::KwUnsafe => {
@@ -1041,14 +1069,7 @@ impl Parser {
         self.expect(TokenKind::KwElse, "'else'")?;
         let body = self.parse_block()?;
         let span = span_between(start, body.span);
-        // Represent bare-guard as an If with from_guard semantics kept
-        // in the condition position; consumers check `else_` presence.
-        Some(Stmt::If {
-            cond,
-            then: body,
-            else_: None,
-            span,
-        })
+        Some(Stmt::Guard { cond, body, span })
     }
 
     fn parse_if(&mut self, start: Span) -> Option<Stmt> {
@@ -1283,13 +1304,11 @@ impl Parser {
             TokenKind::ShlEq => "<<=",
             TokenKind::ShrEq => ">>=",
             _ => {
-                let end = if self.at(TokenKind::Semi) {
-                    self.bump().span
-                } else {
-                    expr.span
-                };
+                let semi = self.at(TokenKind::Semi);
+                let end = if semi { self.bump().span } else { expr.span };
                 return Some(Stmt::Expr {
                     expr,
+                    semi,
                     span: span_between(start, end),
                 });
             }
@@ -1318,9 +1337,10 @@ impl Parser {
 
     fn parse_coalesce(&mut self) -> Option<Expr> {
         let mut lhs = self.parse_or()?;
-        while self.at(TokenKind::QuestionQuestion) {
+        // Groups from the right, as in slangc: `a ?? (b ?? c)`.
+        if self.at(TokenKind::QuestionQuestion) {
             self.bump();
-            let rhs = self.parse_or()?;
+            let rhs = self.parse_coalesce()?;
             let span = span_between(lhs.span, rhs.span);
             lhs = Expr {
                 span,
@@ -1405,7 +1425,12 @@ impl Parser {
                     break;
                 };
             self.bump();
-            let rhs = sub(self)?;
+            // slangc reads a whole expression on each side: `0..n - 1`.
+            let rhs = if op == ".." || op == "..=" {
+                self.parse_index_expr()?
+            } else {
+                sub(self)?
+            };
             let span = span_between(lhs.span, rhs.span);
             lhs = Expr {
                 span,
@@ -2033,8 +2058,10 @@ fn stmt_span(s: &Stmt) -> Span {
         | Stmt::Break { span }
         | Stmt::Continue { span }
         | Stmt::Expr { span, .. }
+        | Stmt::Guard { span, .. }
         | Stmt::GuardLet { span, .. }
         | Stmt::Spawn { span, .. }
+        | Stmt::Defer { span, .. }
         | Stmt::IfLet { span, .. }
         | Stmt::Select { span, .. }
         | Stmt::Switch { span, .. }
