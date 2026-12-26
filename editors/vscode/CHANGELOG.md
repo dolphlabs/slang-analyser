@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
 - More of slang parses, formats and highlights: enum variants with a payload
   (`Circle(float)`), lifetimes (`fn f<'a>(x: &'a int)`), `*mut T`, `when` on a
