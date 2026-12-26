@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `blocking extern fn` parses, formats and highlights. `blocking` stays free
+  as a name, as in slangc.
+
 ## 0.2.1
 
 - Synced native package signatures with `slang v0.3.3` (503 signatures across 17

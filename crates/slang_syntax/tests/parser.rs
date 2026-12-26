@@ -131,3 +131,22 @@ fn should_parse_field_access_before_block() {
     let f = parse_src("fn f() {\n    if !peer.allow_dms {\n        return 1;\n    }\n}\n");
     assert_eq!(f.items.len(), 1);
 }
+
+#[test]
+fn should_parse_blocking_extern_fn() {
+    let f = parse_src(
+        "blocking extern fn slow(ms: i32) -> i32;\nextern fn fast();\nlet blocking = 7;\nblocking = blocking + 1;\n",
+    );
+    assert!(matches!(&f.items[0], slang_syntax::Item::Fn(f) if f.extern_ && f.blocking));
+    assert!(matches!(&f.items[1], slang_syntax::Item::Fn(f) if f.extern_ && !f.blocking));
+    assert_eq!(f.body.len(), 1);
+}
+
+#[test]
+fn should_reject_blocking_slang_fn_and_recover() {
+    let toks = slang_syntax::lex("blocking fn f() {}\nfn g() {}\n").unwrap();
+    let (f, errors) = slang_syntax::parse(toks);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].message.contains("blocking extern fn"));
+    assert_eq!(f.items.len(), 2);
+}
