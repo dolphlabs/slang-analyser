@@ -1,8 +1,6 @@
 # AGENTS.md — slanganalyser
 
-Read this whole file before changing anything. The global studio rules in
-`/Users/utee/AGENTS.md` also apply; this file adds what is specific to this
-repository. Where the two disagree, the global rules win.
+Read this whole file before changing anything.
 
 ## 1. What this is, and the bar
 
@@ -43,7 +41,7 @@ The bar for every change:
   imperative, body saying what and why. One commit per feature; stage files
   by name, never `git add -A`.
 - **End every task with a `## Git` section** (commit messages, PR title, PR
-  description), per the global rules.
+  description).
 - Verify with `cargo test --workspace`, `cargo fmt --all --check`, and
   `cargo clippy --workspace --all-targets -- -D warnings` before committing.
 
