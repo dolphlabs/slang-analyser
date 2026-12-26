@@ -33,6 +33,7 @@ pub enum TokenKind {
     KwExtern,
     KwLink,
     KwSpawn,
+    KwDefer,
     KwBreak,
     KwContinue,
     KwUnsafe,
@@ -155,6 +156,7 @@ impl TokenKind {
             TokenKind::KwExtern => "'extern'",
             TokenKind::KwLink => "'link'",
             TokenKind::KwSpawn => "'spawn'",
+            TokenKind::KwDefer => "'defer'",
             TokenKind::KwBreak => "'break'",
             TokenKind::KwContinue => "'continue'",
             TokenKind::KwUnsafe => "'unsafe'",
@@ -266,6 +268,7 @@ impl TokenKind {
                 | TokenKind::KwExtern
                 | TokenKind::KwLink
                 | TokenKind::KwSpawn
+                | TokenKind::KwDefer
                 | TokenKind::KwBreak
                 | TokenKind::KwContinue
                 | TokenKind::KwUnsafe
@@ -347,6 +350,7 @@ pub fn keyword_kind(text: &str) -> Option<TokenKind> {
         "extern" => TokenKind::KwExtern,
         "link" => TokenKind::KwLink,
         "spawn" => TokenKind::KwSpawn,
+        "defer" => TokenKind::KwDefer,
         "break" => TokenKind::KwBreak,
         "continue" => TokenKind::KwContinue,
         "unsafe" => TokenKind::KwUnsafe,

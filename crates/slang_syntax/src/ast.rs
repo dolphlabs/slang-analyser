@@ -200,6 +200,14 @@ pub enum Stmt {
     },
     Expr {
         expr: Expr,
+        /// Ends in `;`. A block's last expression without one is its value.
+        semi: bool,
+        span: Span,
+    },
+    /// `guard cond else { }`: the body runs when `cond` is false.
+    Guard {
+        cond: Expr,
+        body: Block,
         span: Span,
     },
     GuardLet {
@@ -211,6 +219,10 @@ pub enum Stmt {
         span: Span,
     },
     Spawn {
+        call: Expr,
+        span: Span,
+    },
+    Defer {
         call: Expr,
         span: Span,
     },

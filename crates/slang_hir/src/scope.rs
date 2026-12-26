@@ -86,8 +86,10 @@ pub(crate) fn stmt_span(s: &Stmt) -> &Span {
         | Stmt::Break { span }
         | Stmt::Continue { span }
         | Stmt::Expr { span, .. }
+        | Stmt::Guard { span, .. }
         | Stmt::GuardLet { span, .. }
         | Stmt::Spawn { span, .. }
+        | Stmt::Defer { span, .. }
         | Stmt::IfLet { span, .. }
         | Stmt::Select { span, .. }
         | Stmt::Switch { span, .. }
@@ -220,7 +222,9 @@ fn walk_stmt<'a>(s: &'a Stmt, offset: usize, mode: Mode, out: &mut Vec<Binding<'
                 Some(Else::If(_)) | None => {}
             }
         }
-        Stmt::While { body, .. } | Stmt::Unsafe { body, .. } => walk_block(body, offset, mode, out),
+        Stmt::While { body, .. } | Stmt::Unsafe { body, .. } | Stmt::Guard { body, .. } => {
+            walk_block(body, offset, mode, out)
+        }
         Stmt::ForRange {
             name,
             start,
@@ -352,7 +356,8 @@ fn walk_stmt<'a>(s: &'a Stmt, offset: usize, mode: Mode, out: &mut Vec<Binding<'
         | Stmt::Break { .. }
         | Stmt::Continue { .. }
         | Stmt::Expr { .. }
-        | Stmt::Spawn { .. } => {}
+        | Stmt::Spawn { .. }
+        | Stmt::Defer { .. } => {}
     }
 }
 

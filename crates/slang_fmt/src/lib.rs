@@ -4,6 +4,10 @@
 //! `;`-terminated statements, spaces around operators, `//` comments kept
 //! on their own line or trailed on the statement they share a line with.
 //! Formatting is idempotent: `format(format(x)) == format(x)`.
+//!
+//! The result is parsed again and compared with the source: if the program
+//! is not the same one, or a comment is gone, `format` returns an error and
+//! the file is left as it was.
 
 use slang_syntax::{
     lex_with_comments, parse, Block, Else, EnumDecl, Expr, ExprKind, File, FnDecl, ImplDecl, Item,
@@ -34,7 +38,9 @@ impl std::fmt::Display for FormatError {
 
 impl std::error::Error for FormatError {}
 
-struct Printer {
+struct Printer<'a> {
+    /// The source: literals are copied from it as written.
+    src: &'a str,
     out: String,
     indent: usize,
     opt: FormatOptions,
@@ -42,7 +48,7 @@ struct Printer {
     cursor: usize,
 }
 
-impl Printer {
+impl Printer<'_> {
     fn pad(&mut self) {
         for _ in 0..self.indent * self.opt.indent_width {
             self.out.push(' ');
@@ -84,7 +90,9 @@ pub fn format_with(opt: &FormatOptions, src: &str) -> Result<String, FormatError
             message: first.to_string(),
         });
     }
+    let written = comments.len();
     let mut p = Printer {
+        src,
         out: String::new(),
         indent: 0,
         opt: opt.clone(),
@@ -99,42 +107,84 @@ pub fn format_with(opt: &FormatOptions, src: &str) -> Result<String, FormatError
         p.out.push_str(c.text.trim());
         p.out.push('\n');
     }
+    if !same_program(&file, written, &p.out) {
+        return Err(FormatError {
+            message: "not formatted: the result would not be the same program".into(),
+        });
+    }
     Ok(p.out)
 }
 
+/// `out` parses to `file`, places aside, and has all `comments` of them.
+fn same_program(file: &File, comments: usize, out: &str) -> bool {
+    let Ok((toks, kept)) = lex_with_comments(out) else {
+        return false;
+    };
+    let (again, errors) = parse(toks);
+    errors.is_empty() && kept.len() == comments && shape(file) == shape(&again)
+}
+
+/// The tree as text, without its spans.
+fn shape(file: &File) -> String {
+    let all = format!("{:?}", in_order(file));
+    let mut parts = all.split("Span { offset: ");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str(part.split_once('}').map_or(part, |(_, rest)| rest));
+    }
+    out
+}
+
+/// A top-level item or statement. The parser keeps the two apart, but a
+/// `let` runs where it stands among the statements.
+#[derive(Debug)]
+enum Top<'a> {
+    Item(&'a Item),
+    Stmt(&'a Stmt),
+}
+
+/// Everything at the top level, in source order.
+fn in_order(f: &File) -> Vec<Top<'_>> {
+    let mut all: Vec<(usize, Top)> = Vec::new();
+    all.extend(f.items.iter().map(|i| (item_span(i).offset, Top::Item(i))));
+    all.extend(f.body.iter().map(|s| (stmt_span(s).offset, Top::Stmt(s))));
+    all.sort_by_key(|(at, _)| *at);
+    all.into_iter().map(|(_, t)| t).collect()
+}
+
 fn fmt_file(p: &mut Printer, f: &File) {
-    for item in &f.items {
-        let line = item_line(item);
+    let mut after_decl = false;
+    for top in in_order(f) {
+        let line = match &top {
+            Top::Item(i) => item_span(i).line,
+            Top::Stmt(s) => stmt_line(s),
+        };
+        if after_decl && matches!(top, Top::Stmt(_)) {
+            p.out.push('\n');
+        }
+        after_decl = matches!(&top, Top::Item(i) if !matches!(i, Item::Let { .. }));
         p.drain_leading(line);
-        fmt_item(p, item);
+        match top {
+            Top::Item(i) => fmt_item(p, i),
+            Top::Stmt(s) => fmt_stmt(p, s),
+        }
         p.drain_trailing(line);
         p.out.push('\n');
-    }
-    if !f.items.is_empty() && !f.body.is_empty() {
-        p.out.push('\n');
-    }
-    for (i, s) in f.body.iter().enumerate() {
-        let line = stmt_line(s);
-        p.drain_leading(line);
-        fmt_stmt(p, s);
-        p.drain_trailing(line);
-        p.out.push('\n');
-        let _ = i;
     }
     // Blank line between consecutive top-level statements is normalized
     // away; one item per line keeps diffs minimal for agents.
 }
 
-fn item_line(item: &Item) -> u32 {
+fn item_span(item: &Item) -> Span {
     match item {
-        Item::Import { span, .. } | Item::Link { span, .. } | Item::Include { span, .. } => {
-            span.line
-        }
-        Item::Let { span, .. } => span.line,
-        Item::Fn(f) => f.span.line,
-        Item::Struct(s) => s.span.line,
-        Item::Impl(i) => i.span.line,
-        Item::Enum(e) => e.span.line,
+        Item::Import { span, .. }
+        | Item::Link { span, .. }
+        | Item::Include { span, .. }
+        | Item::Let { span, .. } => *span,
+        Item::Fn(f) => f.span,
+        Item::Struct(s) => s.span,
+        Item::Impl(i) => i.span,
+        Item::Enum(e) => e.span,
     }
 }
 
@@ -315,6 +365,10 @@ fn fmt_block(p: &mut Printer, b: &Block) {
 }
 
 fn stmt_line(s: &Stmt) -> u32 {
+    stmt_span(s).line
+}
+
+fn stmt_span(s: &Stmt) -> Span {
     match s {
         Stmt::Let { span, .. }
         | Stmt::Assign { span, .. }
@@ -326,12 +380,14 @@ fn stmt_line(s: &Stmt) -> u32 {
         | Stmt::Break { span }
         | Stmt::Continue { span }
         | Stmt::Expr { span, .. }
+        | Stmt::Guard { span, .. }
         | Stmt::GuardLet { span, .. }
         | Stmt::Spawn { span, .. }
+        | Stmt::Defer { span, .. }
         | Stmt::IfLet { span, .. }
         | Stmt::Select { span, .. }
         | Stmt::Switch { span, .. }
-        | Stmt::Unsafe { span, .. } => span.line,
+        | Stmt::Unsafe { span, .. } => *span,
     }
 }
 
@@ -427,9 +483,17 @@ fn fmt_stmt_inline(p: &mut Printer, s: &Stmt) {
         }
         Stmt::Break { .. } => p.out.push_str("break;"),
         Stmt::Continue { .. } => p.out.push_str("continue;"),
-        Stmt::Expr { expr, .. } => {
+        Stmt::Expr { expr, semi, .. } => {
             fmt_expr(p, expr, 0);
-            p.out.push(';');
+            if *semi {
+                p.out.push(';');
+            }
+        }
+        Stmt::Guard { cond, body, .. } => {
+            p.out.push_str("guard ");
+            fmt_expr(p, cond, 0);
+            p.out.push_str(" else ");
+            fmt_block(p, body);
         }
         Stmt::GuardLet {
             name,
@@ -452,6 +516,11 @@ fn fmt_stmt_inline(p: &mut Printer, s: &Stmt) {
                 p.out.push(' ');
             }
             fmt_block(p, body);
+        }
+        Stmt::Defer { call, .. } => {
+            p.out.push_str("defer ");
+            fmt_expr(p, call, 0);
+            p.out.push(';');
         }
         Stmt::Spawn { call, .. } => {
             p.out.push_str("spawn ");
@@ -537,10 +606,14 @@ fn fmt_select_case(p: &mut Printer, c: &SelectCase) {
     p.pad();
     if c.is_send {
         p.out.push_str("case ");
-        fmt_expr(p, &c.ch, 0);
         if let Some(v) = &c.val {
+            p.out.push_str("chan_send(");
+            fmt_expr(p, &c.ch, 0);
             p.out.push_str(", ");
             fmt_expr(p, v, 0);
+            p.out.push(')');
+        } else {
+            fmt_expr(p, &c.ch, 0);
         }
     } else {
         p.out.push_str("case let ");
@@ -680,16 +753,12 @@ fn precedence(op: &str) -> u8 {
 
 fn fmt_expr(p: &mut Printer, e: &Expr, parent_prec: u8) {
     match &e.kind {
-        ExprKind::Int { value, big_u64 } => {
-            if *big_u64 {
-                p.out.push_str(&(*value as u64).to_string());
-            } else {
-                p.out.push_str(&value.to_string());
-            }
+        // As written: 3.0 stays a float, 0xff stays hex, escapes stay.
+        ExprKind::Int { .. } | ExprKind::Float(_) | ExprKind::String(_) | ExprKind::Bytes(_) => {
+            let end = e.span.offset + e.span.len;
+            p.out
+                .push_str(p.src.get(e.span.offset..end).unwrap_or_default());
         }
-        ExprKind::Float(v) => p.out.push_str(&v.to_string()),
-        ExprKind::String(s) => fmt_string(p, s),
-        ExprKind::Bytes(b) => fmt_bytes(p, b),
         ExprKind::Bool(b) => p.out.push_str(if *b { "true" } else { "false" }),
         ExprKind::Ident(n) => p.out.push_str(n),
         ExprKind::Binary { op, lhs, rhs } => {
@@ -698,16 +767,29 @@ fn fmt_expr(p: &mut Printer, e: &Expr, parent_prec: u8) {
             if need {
                 p.out.push('(');
             }
-            fmt_expr(p, lhs, prec);
+            // `??` groups from the right, the others from the left
+            let right = u8::from(op == "??");
+            fmt_expr(p, lhs, prec + right);
             p.out.push_str(&format!(" {op} "));
-            fmt_expr(p, rhs, prec + 1);
+            fmt_expr(p, rhs, prec + 1 - right);
             if need {
                 p.out.push(')');
             }
         }
         ExprKind::Unary { op, operand } => {
+            // A cast binds tighter, and a call, field or index tighter yet.
+            let need = parent_prec > 13;
+            if need {
+                p.out.push('(');
+            }
             p.out.push_str(op);
+            if op == "&mut" {
+                p.out.push(' ');
+            }
             fmt_expr(p, operand, 13);
+            if need {
+                p.out.push(')');
+            }
         }
         ExprKind::Call { name, callee, args } => {
             if let Some(n) = name {
@@ -725,9 +807,17 @@ fn fmt_expr(p: &mut Printer, e: &Expr, parent_prec: u8) {
             p.out.push(')');
         }
         ExprKind::Cast { operand, ty } => {
-            fmt_expr(p, operand, 13);
+            let need = parent_prec > 13;
+            if need {
+                p.out.push('(');
+            }
+            let chained = matches!(operand.kind, ExprKind::Cast { .. });
+            fmt_expr(p, operand, if chained { 13 } else { 14 });
             p.out.push_str(" as ");
             fmt_type(p, ty);
+            if need {
+                p.out.push(')');
+            }
         }
         ExprKind::Index { base, index } => {
             fmt_expr(p, base, 14);
@@ -844,50 +934,6 @@ fn fmt_expr(p: &mut Printer, e: &Expr, parent_prec: u8) {
     }
 }
 
-fn fmt_string(p: &mut Printer, s: &str) {
-    p.out.push('"');
-    // Decoded strings carry interpolations between \x01 markers.
-    let mut in_interp = false;
-    for chunk in s.split('\x01') {
-        if in_interp {
-            p.out.push_str("${");
-            p.out.push_str(chunk);
-            p.out.push('}');
-        } else {
-            for c in chunk.chars() {
-                match c {
-                    '"' => p.out.push_str("\\\""),
-                    '\\' => p.out.push_str("\\\\"),
-                    '\n' => p.out.push_str("\\n"),
-                    '\t' => p.out.push_str("\\t"),
-                    '\r' => p.out.push_str("\\r"),
-                    '\0' => p.out.push_str("\\0"),
-                    _ => p.out.push(c),
-                }
-            }
-        }
-        in_interp = !in_interp;
-    }
-    p.out.push('"');
-}
-
-fn fmt_bytes(p: &mut Printer, b: &[u8]) {
-    p.out.push_str("b\"");
-    for &c in b {
-        match c {
-            b'"' => p.out.push_str("\\\""),
-            b'\\' => p.out.push_str("\\\\"),
-            10 => p.out.push_str("\\n"),
-            9 => p.out.push_str("\\t"),
-            13 => p.out.push_str("\\r"),
-            0 => p.out.push_str("\\0"),
-            32..=126 => p.out.push(c as char),
-            _ => p.out.push_str(&format!("\\x{c:02x}")),
-        }
-    }
-    p.out.push('"');
-}
-
 // Re-exported for the LSP layer: statement span lines.
 pub use slang_syntax::Span;
 
@@ -950,6 +996,36 @@ mod tests {
             out.contains("id: int `json:\"userId,omitempty\"` }"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn should_keep_the_program() {
+        for src in [
+            "fn f() {\n    defer c.drop(h);\n    set(&mut s, &t, *p);\n}\n",
+            "let a = 3.0 + 1.50 + 0xff + 1_000;\n",
+            "let s = \"a\\t${x + 1}\\\"\";\n",
+            "fn f() {\n    select {\n        case chan_send(ch, 1) {\n            g();\n        }\n    }\n}\n",
+            "let a = (-x) as u32;\nlet b = -x as u32;\nlet c = (x as u32).max(1);\nlet d = (*p).name;\n",
+            "fn f(n: int) -> int {\n    g();\n    n * 2\n}\n",
+            "fn f() {\n    guard x < 4 else {\n        return;\n    }\n}\n",
+            "for i in 0..n - 3 {\n    g(i);\n}\n",
+            "let a = f();\ng(a);\nlet b = 1;\nh(b);\n",
+            "let a = b ?? c ?? d;\nlet e = (b ?? c) ?? d;\n",
+            "let a = x as i64 as u32;\nlet b = x - (y - z);\n",
+        ] {
+            assert_eq!(fmt(src), src);
+        }
+    }
+
+    #[test]
+    fn should_leave_a_program_it_would_change() {
+        let (file, _) = parse(lex_with_comments("let a = 1;\n").unwrap().0);
+        assert!(same_program(&file, 0, "let   a = 1"));
+        assert!(!same_program(&file, 0, "let a = 2;"));
+        assert!(!same_program(&file, 1, "let a = 1;"));
+        assert!(!same_program(&file, 0, "let a = ;"));
+        let (file, _) = parse(lex_with_comments("f(); let a = 1;").unwrap().0);
+        assert!(!same_program(&file, 0, "let a = 1; f();"));
     }
 
     #[test]

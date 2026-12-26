@@ -10,6 +10,14 @@
 - Fix: struct tags (`` `json:"name"` ``). A file with one had no analysis at
   all, and could not be formatted.
 - Fix: `pub extern fn` is offered to the packages that import it.
+- Fix: formatting could change a program. It dropped the space in `&mut x`,
+  turned `guard c else { .. }` into `if c { .. }`, moved top-level `let`s above
+  the statements before them, split `defer f();` in two, wrote `3.0` as `3`,
+  broke `case chan_send(..)`, and added `;` to a returned last expression. It
+  now compares its result with the source and leaves the file alone if the
+  program is not the same.
+- Fix: `defer` is a keyword, a range may end in any expression (`0..n - 1`),
+  and `a ?? b ?? c` groups from the right, as in slangc.
 
 ## 0.2.1
 

@@ -216,3 +216,30 @@ fn should_reject_what_slangc_rejects_and_recover() {
     }
     assert!(slang_syntax::lex("struct S { a: int `json }\n").is_err());
 }
+
+#[test]
+fn should_parse_defer_as_a_statement() {
+    let f = parse_src("fn f() { defer c.drop(h); defer close(fd); }");
+    let slang_syntax::Item::Fn(f) = &f.items[0] else {
+        panic!("fn")
+    };
+    let body = &f.body.as_ref().unwrap().stmts;
+    assert_eq!(body.len(), 2);
+    assert!(body
+        .iter()
+        .all(|s| matches!(s, slang_syntax::Stmt::Defer { .. })));
+    let (_, errors) = parse(lex("fn f() { defer x; }").unwrap());
+    assert!(errors[0]
+        .to_string()
+        .contains("requires a function or method call"));
+}
+
+#[test]
+fn should_read_a_whole_expression_after_a_range() {
+    let f = parse_src("for i in a + 1..n - 1 { g(i); }\nfor i in 0..=len(xs) * 2 + 1 { g(i); }\n");
+    let slang_syntax::Stmt::ForRange { end, .. } = &f.body[0] else {
+        panic!("range")
+    };
+    assert!(matches!(&end.kind, slang_syntax::ExprKind::Binary { op, .. } if op == "-"));
+    assert_eq!(f.body.len(), 2);
+}

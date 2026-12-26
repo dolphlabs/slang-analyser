@@ -114,8 +114,8 @@ const BUILTINS: &[&str] = &[
 /// Keywords, as the lexer recognises them (`token.rs` `keyword`).
 const KEYWORDS: &[&str] = &[
     "let", "fn", "if", "else", "while", "return", "true", "false", "pub", "import", "guard", "for",
-    "in", "as", "struct", "enum", "gc", "own", "mut", "impl", "extern", "link", "spawn", "break",
-    "continue", "unsafe", "select", "switch", "case", "default",
+    "in", "as", "struct", "enum", "gc", "own", "mut", "impl", "extern", "link", "spawn", "defer",
+    "break", "continue", "unsafe", "select", "switch", "case", "default",
 ];
 
 /// Builtin type names, as the lexer recognises them.
@@ -789,6 +789,15 @@ fn run(count: int) -> int {
         assert_eq!(sleep.kind, CompletionKind::Function);
         assert!(sleep.detail.starts_with("fn sleep("), "{}", sleep.detail);
         assert!(items.iter().all(|c| c.kind == CompletionKind::Function));
+    }
+
+    #[test]
+    fn should_offer_locals_of_a_guard_body() {
+        let src = "fn f(n: int) {\n    guard n > 0 else {\n        let why = \"low\";\n        \n    }\n}\n";
+        let path = PathBuf::from("main.sl");
+        let db = Db::load_single("main", &path, src).unwrap();
+        let cur = src.find("        \n").unwrap() + 8;
+        assert_eq!(find(&db.completions(&path, src, cur), "why").detail, "str");
     }
 
     #[test]
