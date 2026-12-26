@@ -165,6 +165,7 @@ impl Parser {
             | TokenKind::KwExtern
             | TokenKind::KwGc => Some(Top::Item(self.parse_item()?)),
             _ if self.at_blocking() => Some(Top::Item(self.parse_item()?)),
+            _ if self.at_include() => Some(Top::Item(self.parse_include())),
             TokenKind::KwLet => {
                 // Top-level `let` is a package global / main local.
                 let s = self.bump().span; // let
@@ -257,6 +258,30 @@ impl Parser {
         }
     }
 
+    /// `include "x.h"`. Like `blocking`, a word only there.
+    fn at_include(&self) -> bool {
+        self.at(TokenKind::Ident)
+            && self.peek().text.as_deref() == Some("include")
+            && self.peek2_kind() == TokenKind::String
+    }
+
+    fn parse_include(&mut self) -> Item {
+        let start = self.bump().span; // include
+        let header = self.bump().text.unwrap_or_default().replace('\x01', "");
+        if header.is_empty() || header.contains(['"', '<', '>', '\\', '\n']) {
+            self.err_here(
+                "include takes a C header: include \"sys/time.h\", or \
+                 \"./shim.h\" for one beside this file",
+            );
+        }
+        let end = self.peek().span;
+        self.expect(TokenKind::Semi, "';'");
+        Item::Include {
+            header,
+            span: span_between(start, end),
+        }
+    }
+
     /// `blocking` before `extern` or `fn`. It is a word only there, so it
     /// stays free as a name (`parse_program` in slang's `src/parser.c`).
     fn at_blocking(&self) -> bool {
@@ -289,11 +314,25 @@ impl Parser {
                 self.bump();
                 // Peek, don't consume: parse_fn bumps `fn` itself, and an
                 // expect here would eat the function's name instead.
+                if self.at(TokenKind::KwStruct) && !blocking {
+                    return self.parse_extern_struct(pub_).map(Item::Struct);
+                }
                 if !self.at(TokenKind::KwFn) {
-                    self.err_here("expected 'fn' after 'extern'");
+                    self.err_here(if blocking {
+                        "expected 'fn' after 'blocking extern'"
+                    } else {
+                        "expected 'fn' or 'struct' after 'extern'"
+                    });
                     return None;
                 }
                 self.parse_fn(pub_, true).map(|mut f| {
+                    if blocking && f.body.is_some() {
+                        self.err_here(&format!(
+                            "'blocking' is for C functions slang calls; '{}' has a \
+                             body, so C calls it, and it may wait as it is",
+                            f.name
+                        ));
+                    }
                     f.blocking = blocking;
                     Item::Fn(f)
                 })
@@ -403,7 +442,7 @@ impl Parser {
             self.bump();
             ret = Some(self.parse_type()?);
         }
-        if extern_ {
+        if extern_ && !self.at(TokenKind::LBrace) {
             let end = if self.at(TokenKind::Semi) {
                 self.bump().span
             } else {
@@ -426,7 +465,7 @@ impl Parser {
         let span = span_between(start, body.span);
         Some(FnDecl {
             pub_,
-            extern_: false,
+            extern_,
             blocking: false,
             name,
             tparams,
@@ -437,11 +476,42 @@ impl Parser {
         })
     }
 
+    fn parse_extern_struct(&mut self, pub_: bool) -> Option<StructDecl> {
+        let mut s = self.parse_struct_as(pub_, false, true)?;
+        s.extern_ = true;
+        if !s.tparams.is_empty() {
+            self.err_here(
+                "an extern struct cannot have type or lifetime parameters: C has neither",
+            );
+        } else if s.fields.is_empty() {
+            self.err_here(&format!(
+                "extern struct '{}' has no fields; for a C struct whose fields you \
+                 do not need, use rawptr",
+                s.name
+            ));
+        }
+        Some(s)
+    }
+
     fn parse_struct(&mut self, pub_: bool, gc: bool) -> Option<StructDecl> {
+        self.parse_struct_as(pub_, gc, false)
+    }
+
+    fn parse_struct_as(&mut self, pub_: bool, gc: bool, extern_: bool) -> Option<StructDecl> {
         let start = self.peek().span;
         self.bump(); // struct
         let name = self.expect_ident()?;
         let tparams = self.parse_tparams();
+        let mut tag = None;
+        if self.at(TokenKind::Tag) {
+            if !extern_ {
+                self.err_here(
+                    "only an extern struct has a tag of its own, for its name in C; \
+                     other tags go on fields",
+                );
+            }
+            tag = self.bump().text;
+        }
         self.expect(TokenKind::LBrace, "'{'");
         let mut fields = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -461,10 +531,17 @@ impl Parser {
                     continue;
                 }
             };
-            let fend = ty.span;
+            let mut fend = ty.span;
+            let mut tag = None;
+            if self.at(TokenKind::Tag) {
+                let t = self.bump();
+                fend = t.span;
+                tag = t.text;
+            }
             fields.push(Field {
                 name: fname,
                 ty,
+                tag,
                 span: span_between(fstart, fend),
             });
             if self.at(TokenKind::Comma) {
@@ -475,6 +552,8 @@ impl Parser {
         Some(StructDecl {
             pub_,
             gc,
+            extern_,
+            tag,
             name,
             tparams,
             fields,
@@ -621,12 +700,42 @@ impl Parser {
         if self.at(TokenKind::LBracket) {
             let start = self.bump().span;
             let inner = self.parse_type()?;
+            let mut len = None;
+            if self.at(TokenKind::Semi) {
+                self.bump(); // `[T; N]`, in an extern struct
+                if !self.at(TokenKind::Int) {
+                    self.err_here("expected the array's length, a number");
+                    return None;
+                }
+                let n = self.bump().int_val;
+                if !(1..=65536).contains(&n) {
+                    self.err_here("a fixed array's length must be from 1 to 65536");
+                }
+                len = Some(n);
+            }
             self.expect(TokenKind::RBracket, "']'")?;
             let end = self.peek().span;
             return Some(Type {
-                kind: TypeKind::Array(Box::new(inner)),
+                kind: match len {
+                    Some(n) => TypeKind::Fixed(Box::new(inner), n),
+                    None => TypeKind::Array(Box::new(inner)),
+                },
                 span: span_between(start, end),
             });
+        }
+        // `extern fn(A) -> R`: a C function pointer.
+        if self.at(TokenKind::KwExtern) {
+            let start = self.bump().span;
+            if !self.at(TokenKind::KwFn) {
+                self.err_here("expected 'fn(..)' after 'extern' in a type");
+                return None;
+            }
+            let mut t = self.parse_type()?;
+            if let TypeKind::Fn { extern_, .. } = &mut t.kind {
+                *extern_ = true;
+            }
+            t.span = span_between(start, t.span);
+            return Some(t);
         }
         // `fn(A, B) -> R` type.
         if self.at(TokenKind::KwFn) {
@@ -649,7 +758,11 @@ impl Parser {
             }
             let end = ret.as_ref().map(|t| t.span).unwrap_or(start);
             return Some(Type {
-                kind: TypeKind::Fn { params, ret },
+                kind: TypeKind::Fn {
+                    extern_: false,
+                    params,
+                    ret,
+                },
                 span: span_between(start, end),
             });
         }
@@ -1940,6 +2053,7 @@ fn type_to_string(t: &Type) -> String {
     match &t.kind {
         TypeKind::Named(n) => n.clone(),
         TypeKind::Array(i) => format!("[{}]", type_to_string(i)),
+        TypeKind::Fixed(i, n) => format!("[{}; {n}]", type_to_string(i)),
         TypeKind::Map { key, val } => {
             format!("map[{}]{}", type_to_string(key), type_to_string(val))
         }
@@ -1954,15 +2068,20 @@ fn type_to_string(t: &Type) -> String {
         TypeKind::Own(i) => format!("own {}", type_to_string(i)),
         TypeKind::Gc(i) => format!("gc {}", type_to_string(i)),
         TypeKind::Ptr(i) => format!("*{}", type_to_string(i)),
-        TypeKind::Fn { params, ret } => {
+        TypeKind::Fn {
+            extern_,
+            params,
+            ret,
+        } => {
+            let c = if *extern_ { "extern " } else { "" };
             let ps = params
                 .iter()
                 .map(type_to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
             match ret {
-                Some(r) => format!("fn({ps}) -> {}", type_to_string(r)),
-                None => format!("fn({ps})"),
+                Some(r) => format!("{c}fn({ps}) -> {}", type_to_string(r)),
+                None => format!("{c}fn({ps})"),
             }
         }
     }

@@ -127,7 +127,9 @@ fn fmt_file(p: &mut Printer, f: &File) {
 
 fn item_line(item: &Item) -> u32 {
     match item {
-        Item::Import { span, .. } | Item::Link { span, .. } => span.line,
+        Item::Import { span, .. } | Item::Link { span, .. } | Item::Include { span, .. } => {
+            span.line
+        }
         Item::Let { span, .. } => span.line,
         Item::Fn(f) => f.span.line,
         Item::Struct(s) => s.span.line,
@@ -147,6 +149,9 @@ fn fmt_item(p: &mut Printer, item: &Item) {
         }
         Item::Link { lib, .. } => {
             p.out.push_str(&format!("link \"{lib}\";"));
+        }
+        Item::Include { header, .. } => {
+            p.out.push_str(&format!("include \"{header}\";"));
         }
         Item::Let {
             pub_,
@@ -204,7 +209,7 @@ fn fmt_fn(p: &mut Printer, f: &FnDecl) {
         p.out.push_str(" -> ");
         fmt_type(p, ret);
     }
-    if f.extern_ {
+    if f.extern_ && f.body.is_none() {
         p.out.push(';');
         return;
     }
@@ -223,11 +228,15 @@ fn fmt_struct(p: &mut Printer, s: &StructDecl) {
     if s.gc {
         p.out.push_str("gc ");
     }
+    if s.extern_ {
+        p.out.push_str("extern ");
+    }
     p.out.push_str("struct ");
     p.out.push_str(&s.name);
     if !s.tparams.is_empty() {
         p.out.push_str(&format!("[{}]", s.tparams.join(", ")));
     }
+    fmt_tag(p, &s.tag);
     p.out.push_str(" { ");
     for (i, f) in s.fields.iter().enumerate() {
         if i > 0 {
@@ -236,8 +245,15 @@ fn fmt_struct(p: &mut Printer, s: &StructDecl) {
         p.out.push_str(&f.name);
         p.out.push_str(": ");
         fmt_type(p, &f.ty);
+        fmt_tag(p, &f.tag);
     }
     p.out.push_str(" }");
+}
+
+fn fmt_tag(p: &mut Printer, tag: &Option<String>) {
+    if let Some(t) = tag {
+        p.out.push_str(&format!(" `{t}`"));
+    }
 }
 
 fn fmt_impl(p: &mut Printer, i: &ImplDecl) {
@@ -566,6 +582,11 @@ fn fmt_type(p: &mut Printer, t: &Type) {
             fmt_type(p, i);
             p.out.push(']');
         }
+        TypeKind::Fixed(i, n) => {
+            p.out.push('[');
+            fmt_type(p, i);
+            p.out.push_str(&format!("; {n}]"));
+        }
         TypeKind::Map { key, val } => {
             p.out.push_str("map[");
             fmt_type(p, key);
@@ -614,7 +635,14 @@ fn fmt_type(p: &mut Printer, t: &Type) {
             p.out.push('*');
             fmt_type(p, i);
         }
-        TypeKind::Fn { params, ret } => {
+        TypeKind::Fn {
+            extern_,
+            params,
+            ret,
+        } => {
+            if *extern_ {
+                p.out.push_str("extern ");
+            }
             p.out.push_str("fn(");
             for (i, q) in params.iter().enumerate() {
                 if i > 0 {
@@ -899,6 +927,29 @@ mod tests {
             "{out}"
         );
         assert_eq!(format(&out).unwrap(), out);
+    }
+
+    #[test]
+    fn should_format_c_declarations() {
+        let out = fmt(
+            "include   \"sys/time.h\";\npub extern struct T `c:\"struct t\"` {a:i64 `c:\"t_a\"`,b:[u8;16],\
+             f:extern fn(rawptr)->i32}\nextern fn g(n:int)->int{return n;}\n",
+        );
+        assert_eq!(
+            out,
+            "include \"sys/time.h\";\npub extern struct T `c:\"struct t\"` { a: i64 `c:\"t_a\"`, \
+             b: [u8; 16], f: extern fn(rawptr) -> i32 }\nextern fn g(n: int) -> int {\n    return n;\n}\n"
+        );
+        assert_eq!(format(&out).unwrap(), out);
+    }
+
+    #[test]
+    fn should_keep_field_tags() {
+        let out = fmt("struct U { id: int `json:\"userId,omitempty\"` }\n");
+        assert!(
+            out.contains("id: int `json:\"userId,omitempty\"` }"),
+            "{out}"
+        );
     }
 
     #[test]

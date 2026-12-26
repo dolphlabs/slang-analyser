@@ -11,6 +11,8 @@ pub struct Type {
 pub enum TypeKind {
     Named(String),
     Array(Box<Type>),
+    /// `[T; N]`, a field of an extern struct.
+    Fixed(Box<Type>, i64),
     Map {
         key: Box<Type>,
         val: Box<Type>,
@@ -28,6 +30,8 @@ pub enum TypeKind {
     Gc(Box<Type>),
     Ptr(Box<Type>),
     Fn {
+        /// `extern fn(..)`: a C function pointer.
+        extern_: bool,
         params: Vec<Type>,
         ret: Option<Box<Type>>,
     },
@@ -44,6 +48,8 @@ pub struct Param {
 pub struct Field {
     pub name: String,
     pub ty: Type,
+    /// The text between the backticks.
+    pub tag: Option<String>,
     pub span: Span,
 }
 
@@ -56,6 +62,11 @@ pub enum Item {
     },
     Link {
         lib: String,
+        span: Span,
+    },
+    /// `include "x.h";`: checks this file's extern declarations.
+    Include {
+        header: String,
         span: Span,
     },
     Let {
@@ -74,6 +85,7 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub pub_: bool,
+    /// A C function; with a body, one that C calls.
     pub extern_: bool,
     /// `blocking extern fn`: the call runs off the worker.
     pub blocking: bool,
@@ -89,6 +101,10 @@ pub struct FnDecl {
 pub struct StructDecl {
     pub pub_: bool,
     pub gc: bool,
+    /// `extern struct`: C's layout.
+    pub extern_: bool,
+    /// Its own tag, `` `c:"struct tm"` ``.
+    pub tag: Option<String>,
     pub name: String,
     pub tparams: Vec<String>,
     pub fields: Vec<Field>,
